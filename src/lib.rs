@@ -103,6 +103,7 @@ mod destroy;
 mod env;
 mod flush;
 mod levels;
+mod memfilter;
 mod memtable;
 mod metrics;
 mod obsolete;

@@ -60,6 +60,7 @@ use roble_format::key::{self, Kind, TRAILER_LEN};
 use roble_format::rangedel::Tombstone;
 
 use crate::error::{Error, Result};
+use crate::memfilter::MemFilter;
 
 /// The tallest a node can be. Four to the twelfth is sixteen million entries,
 /// far past what fits in an arena of a few megabytes.
@@ -168,6 +169,8 @@ pub struct Memtable {
     /// kept so that a write does not allocate one: the key is copied into the
     /// arena at once and the buffer is free again for the next.
     key: Vec<u8>,
+    /// The user keys of its entries, for the lookups of keys it does not hold.
+    filter: MemFilter,
 }
 
 /// How large an arena grows the ordinary way before it goes straight to its
@@ -232,6 +235,7 @@ impl Memtable {
             budget: 0,
             reserved: 0,
             key: Vec::new(),
+            filter: MemFilter::default(),
             // A zero seed would leave the generator stuck, so it is nudged.
             rng: if seed == 0 {
                 0x9e37_79b9_7f4a_7c15
@@ -540,7 +544,36 @@ impl Memtable {
         if height > self.height {
             self.height = height;
         }
+        self.remember(me);
         Ok(())
+    }
+
+    /// Adds the entry of the record at `me` to the filter, which is made again
+    /// from every entry when it has no room for one more.
+    fn remember(&mut self, me: u32) {
+        let mut filter = std::mem::take(&mut self.filter);
+        if filter.fits(self.count) {
+            filter.add(self.user_key(me));
+        } else {
+            filter = MemFilter::for_entries(self.count);
+            let mut at = self.link(NIL, 0);
+            while at != NIL {
+                filter.add(self.user_key(at));
+                at = self.link(at, 0);
+            }
+        }
+        self.filter = filter;
+    }
+
+    fn user_key(&self, node: u32) -> &[u8] {
+        let key = self.key(node);
+        &key[..key.len() - TRAILER_LEN]
+    }
+
+    /// Whether it may hold an entry of `user_key`, a deletion included. False is
+    /// definitive; true may be wrong. It says nothing of the range deletions.
+    pub(crate) fn may_contain(&self, user_key: &[u8]) -> bool {
+        self.filter.may_contain(user_key)
     }
 
     /// Its range deletions, sorted by start key.
@@ -1061,5 +1094,24 @@ mod tests {
                 t.reserved
             );
         }
+    }
+
+    #[test]
+    fn the_filter_knows_every_entry_as_the_memtable_grows() {
+        let mut t = Memtable::new(1);
+        let user = |i: u64| format!("key-{:06}", i * 7919 % 100_003).into_bytes();
+        for i in 0..5000 {
+            let kind = if i % 3 == 0 { Kind::Delete } else { Kind::Set };
+            let mut k = Vec::new();
+            key::encode_into(&user(i), i + 1, kind, &mut k);
+            t.insert(&k, b"value").expect("insert");
+            if i % 97 == 0 || i > 4990 {
+                assert!((0..=i).all(|j| t.may_contain(&user(j))), "after {i}");
+            }
+        }
+        let wrong = (0..5000)
+            .filter(|i| t.may_contain(format!("other-{i}").as_bytes()))
+            .count();
+        assert!(wrong < 250, "{wrong} of 5000");
     }
 }
