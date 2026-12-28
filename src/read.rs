@@ -189,6 +189,25 @@ impl GetBuf {
         &self.value
     }
 
+    /// The search key of `user_key`, built in the buffer's own space.
+    pub(crate) fn target(&mut self, user_key: &[u8]) -> &[u8] {
+        roble_format::key::search_key_into(user_key, &mut self.target);
+        &self.target
+    }
+
+    /// Holds `found`, a key and its value, or nothing, as the answer, in the
+    /// buffer's own space. Returns whether there is one.
+    pub(crate) fn answer(&mut self, found: Option<(&[u8], &[u8])>) -> bool {
+        self.key.clear();
+        self.value.clear();
+        let Some((key, value)) = found else {
+            return false;
+        };
+        self.key.extend_from_slice(key);
+        self.value.extend_from_slice(value);
+        true
+    }
+
     /// Takes the answer out as a [`Found`], leaving the buffer empty.
     ///
     /// This moves the two buffers rather than copying them, so it gives up
