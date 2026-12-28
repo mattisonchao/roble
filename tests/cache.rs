@@ -418,3 +418,38 @@ fn forgetting_an_entry_gives_its_room_back() {
         "and the new one fits in the room the forgotten one gave back"
     );
 }
+
+#[compio::test]
+async fn a_deleted_tables_blocks_leave_the_cache_with_it() {
+    // The same keys written over and over: each round's table replaces the one
+    // before, which was read and so has its blocks in the cache. Nothing looks
+    // those up again, and with room left in the budget nothing evicts them, so
+    // the cache held every round's until it was full.
+    let env = SimEnv::new();
+    let dir = PathBuf::from("/db");
+    let caches: Caches<SimFs> = Caches::new(DEFAULT_OPEN_TABLES, 64 << 20);
+    let db = roble::open_with(&env, &dir, Options::new().create_if_missing(true).caches(caches.clone()))
+        .await
+        .expect("create");
+    let key = |i: u32| format!("key-{i:04}").into_bytes();
+    let round_bytes = 500 * 1000;
+    for round in 0..20u8 {
+        for i in 0..500 {
+            db.put(&key(i), &vec![round; 1000]).await.expect("put");
+        }
+        db.flush().await.expect("flush");
+        while !db.compact_once().await.expect("compact").is_empty() {}
+        db.remove_obsolete_files().await.expect("sweep");
+        for i in 0..500 {
+            let found = db.get(&key(i), Comparison::Equal).await.expect("get");
+            assert_eq!(found.expect("there").value, vec![round; 1000]);
+        }
+    }
+    let held = caches.block_bytes_held();
+    assert!(held >= round_bytes, "the live table was read: {held} bytes");
+    // L0 may keep a few rounds that no compaction was due for yet
+    assert!(
+        held < 6 * round_bytes,
+        "{held} bytes held for {round_bytes} bytes of records"
+    );
+}

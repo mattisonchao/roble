@@ -174,14 +174,19 @@ impl<K: Eq + Hash + Clone, V: Clone> Clock<K, V> {
     /// gone because the thing it described is gone — and counting it would
     /// report pressure that never happened.
     pub fn remove(&mut self, key: &K) {
-        let Some(at) = self.index.remove(key) else {
-            return;
-        };
-        if let Some(slot) = self.slots[at].take() {
+        self.take(key);
+    }
+
+    /// As [`remove`](Self::remove), and says what was there.
+    pub(crate) fn take(&mut self, key: &K) -> Option<V> {
+        let at = self.index.remove(key)?;
+        let gone = self.slots[at].take();
+        if let Some(slot) = &gone {
             self.used -= slot.cost;
         }
         self.free.push(at);
         self.usage_changed();
+        gone.map(|slot| slot.value)
     }
 
     /// Adds `key`, evicting until it fits.
@@ -306,11 +311,14 @@ const GHOST_FLOOR: usize = 64;
 /// One block of an [`S3Fifo`], with what its queues need to know.
 struct Queued<K, V> {
     key: K,
-    value: V,
+    /// None once it was removed: its slot goes when its queue comes to it.
+    value: Option<V>,
     cost: usize,
     /// Hits since it came in, or since it last went round main, up to
     /// three.
     hits: u8,
+    /// Whether it is in the small queue, and not in main.
+    in_small: bool,
 }
 
 /// The block cache's eviction: S3-FIFO (Yang et al., "FIFO queues are all you
@@ -365,6 +373,8 @@ pub struct S3Fifo<K: Eq + Hash + Clone, V: Clone> {
     ghosted: HashMap<K, u64, WordHash>,
     /// How many keys the small queue has let go.
     let_go: u64,
+    /// Slots in the queues whose entry was removed.
+    removed: usize,
     /// What the caches export, if anything, and which of the two this is
     /// (`crate::metrics`).
     metrics: Option<std::rc::Rc<crate::metrics::CacheMetrics>>,
@@ -387,6 +397,7 @@ impl<K: Eq + Hash + Clone, V: Clone> S3Fifo<K, V> {
             ghost: VecDeque::new(),
             ghosted: HashMap::default(),
             let_go: 0,
+            removed: 0,
             metrics: None,
             which: 0,
         }
@@ -397,7 +408,7 @@ impl<K: Eq + Hash + Clone, V: Clone> S3Fifo<K, V> {
         let at = *self.index.get(key)?;
         let queued = self.slots[at].as_mut()?;
         queued.hits = (queued.hits + 1).min(3);
-        Some(queued.value.clone())
+        queued.value.clone()
     }
 
     /// Adds `key`, evicting until it fits: into main if the ghost remembers
@@ -413,9 +424,10 @@ impl<K: Eq + Hash + Clone, V: Clone> S3Fifo<K, V> {
         self.make_room(cost);
         let queued = Queued {
             key: key.clone(),
-            value,
+            value: Some(value),
             cost,
             hits: 0,
+            in_small: !to_main,
         };
         let at = match self.free.pop() {
             Some(at) => {
@@ -464,8 +476,12 @@ impl<K: Eq + Hash + Clone, V: Clone> S3Fifo<K, V> {
     fn take_small(&mut self) {
         let at = self.small.pop_front().expect("called with entries");
         let queued = self.slots[at].as_mut().expect("a queued slot is held");
+        if queued.value.is_none() {
+            return self.free_removed(at);
+        }
         self.small_used -= queued.cost;
         if queued.hits > 0 {
+            queued.in_small = false;
             queued.hits = 0;
             self.main_used += queued.cost;
             self.main.push_back(at);
@@ -492,6 +508,9 @@ impl<K: Eq + Hash + Clone, V: Clone> S3Fifo<K, V> {
     fn take_main(&mut self) {
         let at = self.main.pop_front().expect("called with entries");
         let queued = self.slots[at].as_mut().expect("a queued slot is held");
+        if queued.value.is_none() {
+            return self.free_removed(at);
+        }
         if queued.hits > 0 {
             queued.hits -= 1;
             self.main.push_back(at);
@@ -529,6 +548,55 @@ impl<K: Eq + Hash + Clone, V: Clone> S3Fifo<K, V> {
         limit.set(self.budget as i64);
         self.metrics = Some(metrics);
         self.which = which;
+    }
+
+    /// Drops `key`, which nothing will look up again. Not an eviction, and not
+    /// counted as one.
+    ///
+    /// Its value goes at once, and its slot stays behind, in the middle of a
+    /// queue, at no cost. A cache under its budget never comes to it there, so
+    /// the queues are swept once such slots outnumber the entries.
+    pub fn remove(&mut self, key: &K) {
+        let Some(at) = self.index.remove(key) else {
+            return;
+        };
+        let queued = self.slots[at].as_mut().expect("an indexed slot is held");
+        queued.value = None;
+        queued.hits = 0;
+        let cost = std::mem::take(&mut queued.cost);
+        if queued.in_small {
+            self.small_used -= cost;
+        } else {
+            self.main_used -= cost;
+        }
+        self.removed += 1;
+        if self.removed > self.index.len() + GHOST_FLOOR {
+            self.sweep_removed();
+        }
+        self.usage_changed();
+    }
+
+    /// Frees the slot of a removed entry, which its queue has let go of.
+    fn free_removed(&mut self, at: usize) {
+        self.slots[at] = None;
+        self.free.push(at);
+        self.removed -= 1;
+    }
+
+    /// Takes the slots of the removed entries out of the queues.
+    fn sweep_removed(&mut self) {
+        let (slots, free) = (&mut self.slots, &mut self.free);
+        for queue in [&mut self.small, &mut self.main] {
+            queue.retain(|&at| {
+                let held = slots[at].as_ref().is_some_and(|q| q.value.is_some());
+                if !held {
+                    slots[at] = None;
+                    free.push(at);
+                }
+                held
+            });
+        }
+        self.removed = 0;
     }
 
     /// How many entries it holds.
@@ -668,6 +736,19 @@ impl BlockCache {
             block,
             cost,
         );
+    }
+
+    /// Drops the blocks of a table at `offsets`, of those that are held: the
+    /// table is about to be deleted.
+    pub(crate) fn forget(&self, file_num: u64, offsets: impl Iterator<Item = u64>) {
+        let mut blocks = self.blocks.borrow_mut();
+        for offset in offsets {
+            blocks.remove(&BlockKey {
+                store: self.store,
+                file_num,
+                offset,
+            });
+        }
     }
 
     /// How many bytes of blocks are held, across every store.
@@ -854,10 +935,17 @@ impl<F: Fs> Caches<F> {
     /// What the obsolete sweep calls before deleting a table: the cache
     /// holds a reader for as long as its budget allows, and a reader nobody
     /// is reading is not a reason to keep a file on disk (§5).
+    ///
+    /// Its blocks go with it. No lookup asks for them again, and the block
+    /// cache would keep them until it is full, which on a store that is written
+    /// to is most of what it held. Pebble drops them at the same point
+    /// (`EvictFile`).
     pub(crate) fn forget_table(&self, store: u64, file_num: u64) {
-        self.tables
-            .borrow_mut()
-            .remove(&TableKey { store, file_num });
+        let key = TableKey { store, file_num };
+        let table = self.tables.borrow_mut().take(&key);
+        if let Some(table) = table {
+            table.forget_blocks();
+        }
     }
 
     /// How many tables are held open, against the `open_tables` budget
@@ -902,6 +990,48 @@ mod tests {
         assert!(std::ptr::eq(first, again), "the second seek made another");
     }
 
+    #[test]
+    fn a_removed_block_gives_its_bytes_back_at_once() {
+        let mut c = S3Fifo::new(1000);
+        c.insert(1, "one", 100);
+        c.insert(2, "two", 200);
+        c.remove(&1);
+        c.remove(&9);
+        assert_eq!((c.get(&1), c.get(&2)), (None, Some("two")));
+        assert_eq!((c.used(), c.len()), (200, 1));
+        // Its key can come back, in another slot than the one left behind
+        c.insert(1, "again", 300);
+        assert_eq!((c.get(&1), c.used()), (Some("again"), 500));
+    }
+
+    /// Against a map of what is held: whatever is removed and evicted, the
+    /// bytes are those of the entries, no slot is lost, and the slots left
+    /// behind never outnumber the entries by more than the floor.
+    #[test]
+    fn removals_among_evictions_keep_the_accounting() {
+        let mut c = S3Fifo::new(20_000);
+        let mut rng = 7u64;
+        let mut next = |n: u64| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng % n
+        };
+        for step in 0..200_000 {
+            let key = next(600);
+            match next(4) {
+                0 => c.remove(&key),
+                1 => assert!(c.get(&key).is_none_or(|v| v == key)),
+                _ => c.insert(key, key, 50 + (key % 7) as usize * 10),
+            }
+            let cost: usize = c.index.keys().map(|k| 50 + (k % 7) as usize * 10).sum();
+            assert_eq!(c.used(), cost, "after step {step}");
+            assert!(c.used() <= 20_000);
+            assert_eq!(c.small.len() + c.main.len(), c.len() + c.removed);
+            assert_eq!(c.slots.len(), c.free.len() + c.len() + c.removed);
+            assert!(c.removed <= c.len() + GHOST_FLOOR);
+        }
+    }
     #[test]
     fn block_keys_spread_over_the_low_bits_the_map_buckets_by() {
         // The map takes a key's bucket from the low bits of its hash, so a
