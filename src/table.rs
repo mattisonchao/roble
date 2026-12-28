@@ -138,6 +138,13 @@ impl<D: Disk> std::fmt::Debug for OpenTable<D> {
 }
 
 impl<D: Disk> OpenTable<D> {
+    /// Drops its blocks from the block cache, once the table is to be deleted.
+    pub(crate) fn forget_blocks(&self) {
+        let data = self.index.iter().map(|entry| entry.handle.offset);
+        let values = self.value_blocks.iter().map(|handle| handle.offset);
+        self.blocks.forget(self.file_num, data.chain(values));
+    }
+
     /// Reads a table's structures, leaving the file open for its blocks.
     ///
     /// The refusals are `Table::open`'s, reached through the same
