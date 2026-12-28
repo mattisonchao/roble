@@ -48,11 +48,16 @@ use roble_format::sst::TableWriter;
 ///
 /// Measured on one core of an Apple M-series machine, a merge of 64-byte
 /// values gets through 512 entries in about 85 us of CPU, and 4,096 of them
-/// took 0.65 ms. On a busy 2-vCPU x86 server those 4,096 took 4 to 8 ms, in
-/// which nothing else on the thread ran, so 512 should be 0.5 to 1 ms there.
+/// took 0.65 ms. On a busy 2-vCPU x86 server those 4,096 took 4 to 8 ms.
 /// Compressing the output is the largest part of it. Yielding eight times as
 /// often made no difference to what a whole merge costs that could be
 /// measured.
+///
+/// This is how long a task that is ready to run waits. How long a completed
+/// I/O does is up to the runtime as well: compio-executor 0.1.5 runs up to 61
+/// slices before it polls the driver, which hides the unit from an I/O
+/// altogether, and 0.1.4 does with more than one merge on the thread
+/// (DESIGN.md §9).
 pub const COMPACTION_UNIT: u64 = 512;
 
 /// How many bytes of key and value cost a merge about what an entry does
