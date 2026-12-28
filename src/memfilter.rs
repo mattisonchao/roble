@@ -28,15 +28,15 @@
 use roble_format::filter::hash;
 
 /// The entries a memtable holds before it has a filter: with fewer, the search
-/// is short. It is also what keeps a batch's index, and the memtable of an idle
-/// store, from having one.
+/// is short. It is also what keeps the memtable of an idle store from having
+/// one.
 const FROM: usize = 512;
 
 /// The bits of a cache line, which holds all of a key's.
 const LINE_BITS: usize = 512;
 
-/// The fewest bits there are for an entry. A filter is twice as large once it
-/// would have fewer, so it has between this and twice this.
+/// The fewest bits there are for an entry. A filter that would have fewer is
+/// made again, larger.
 const BITS_PER_ENTRY: usize = 8;
 
 /// The bits a key sets. Nine bits of a mixed hash pick each.
@@ -56,13 +56,19 @@ impl MemFilter {
         entries < FROM || entries * BITS_PER_ENTRY <= self.lines.len() * LINE_BITS
     }
 
-    /// An empty one with room for twice `entries`.
+    /// An empty one with room for `entries`, and for up to twice as many: its
+    /// size is a power of two.
     pub(crate) fn for_entries(entries: usize) -> Self {
-        let lines = (2 * entries * BITS_PER_ENTRY).div_ceil(LINE_BITS);
+        let lines = (entries * BITS_PER_ENTRY).div_ceil(LINE_BITS);
         MemFilter {
-            // Rounded down, it still has room for `entries`
-            lines: vec![[0; LINE_BITS / 64]; (lines + 1).next_power_of_two() / 2],
+            lines: vec![[0; LINE_BITS / 64]; lines.next_power_of_two()],
         }
+    }
+
+    /// How many cache lines it takes.
+    #[cfg(test)]
+    pub(crate) fn lines(&self) -> usize {
+        self.lines.len()
     }
 
     pub(crate) fn add(&mut self, user_key: &[u8]) {
@@ -88,8 +94,8 @@ impl MemFilter {
     /// The line of a key, and its bits there.
     fn place(&self, user_key: &[u8]) -> (usize, impl Iterator<Item = usize> + use<>) {
         let mixed = u64::from(hash(user_key)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        // The low bits pick the line and the high ones the bits: there are never
-        // enough lines for the two to overlap
+        // The low bits pick the line and the high ones the bits. They overlap
+        // past sixteen million entries, which costs only false positives
         let line = (mixed >> 1) as usize & (self.lines.len() - 1);
         let bits = (1..=PROBES).map(move |i| (mixed >> (64 - 9 * i)) as usize % LINE_BITS);
         (line, bits)

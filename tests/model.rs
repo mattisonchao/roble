@@ -440,3 +440,139 @@ async fn compactions_that_leave_tables_in_place_change_no_answer() {
         "{left} tables were left in place, {met} of them met by a range deletion"
     );
 }
+
+/// One of `MANY` keys, of the shapes a filter's hash and the split of a user
+/// key from its trailer could get wrong: tails of every length modulo four,
+/// bytes above 0x7f, and eight bytes at the end that read as a trailer.
+fn many(n: u64) -> Vec<u8> {
+    let name = format!("/oxia/k{n}").into_bytes();
+    match n % 4 {
+        0 => name,
+        1 => [name, vec![0xff; 1 + n as usize % 3]].concat(),
+        2 => [name, n.to_le_bytes().to_vec()].concat(),
+        _ => (n as u16).to_be_bytes().to_vec(),
+    }
+}
+
+const MANY: u64 = 3000;
+
+/// Memtables large enough to have a filter (`src/memfilter.rs`), which the
+/// sixteen keys above never make, over every way an entry gets into one: each
+/// kind of write, a batch, an indexed batch and the replay of a log. A key the
+/// filter did not know would read as its older version in a table, or as
+/// absent. The keys are read after every few batches, so between two times the
+/// filter is made again as well as after it.
+#[compio::test]
+async fn a_large_memtable_answers_what_a_btreemap_would() {
+    for seed in [1u64, 7, 20_261_228] {
+        let mut rng = Rng(seed);
+        let env = SimEnv::new();
+        let dir = PathBuf::from("/db");
+        let options = || {
+            Options::new()
+                .create_if_missing(true)
+                .disable_automatic_compactions(true)
+        };
+        let mut db = roble::open_with(&env, &dir, options()).await.expect("open");
+        let mut model = Model::new();
+        // How often each key was put since it was last deleted: a single
+        // deletion is for a key put once.
+        let mut puts: BTreeMap<Vec<u8>, u32> = BTreeMap::new();
+
+        for step in 0..240usize {
+            let snapshot = db.snapshot().expect("snapshot");
+            let before = model.clone();
+
+            if rng.below(4) == 0 {
+                let mut batch = db.indexed_batch();
+                for _ in 0..1 + rng.below(80) {
+                    let k = many(rng.below(MANY));
+                    let v = format!("i{step}").into_bytes();
+                    batch.put(&k, &v).expect("put");
+                    *puts.entry(k.clone()).or_default() += 1;
+                    model.insert(k, v);
+                }
+                batch.commit().await.expect("commit");
+            } else {
+                let mut batch = Batch::new();
+                for _ in 0..1 + rng.below(80) {
+                    let k = many(rng.below(MANY));
+                    match rng.below(20) {
+                        0..=12 => {
+                            let v = format!("v{step}").into_bytes();
+                            batch.put(&k, &v).expect("put");
+                            *puts.entry(k.clone()).or_default() += 1;
+                            model.insert(k, v);
+                        }
+                        13..=18 => {
+                            match puts.insert(k.clone(), 0) {
+                                Some(1) => batch.single_delete(&k),
+                                Some(_) => batch.delete(&k),
+                                None => batch.delete_sized(&k, 0),
+                            }
+                            .expect("delete");
+                            model.remove(&k);
+                        }
+                        _ => {
+                            let end = [k.clone(), vec![b'9']].concat();
+                            batch.delete_range(&k, &end).expect("delete_range");
+                            model.retain(|key, _| !(*key >= k && *key < end));
+                        }
+                    }
+                }
+                db.write_raw(&mut batch, true).await.expect("write");
+            }
+
+            if step % 8 == 0 {
+                for n in 0..MANY {
+                    let k = many(n);
+                    let got = db.get(&k, Comparison::Equal).await.expect("get");
+                    assert_eq!(
+                        got.map(|f| f.value).as_ref(),
+                        model.get(&k),
+                        "seed {seed} step {step}: key {n}"
+                    );
+                    let got = snapshot.get(&k, Comparison::Equal).await.expect("get");
+                    assert_eq!(
+                        got.map(|f| f.value).as_ref(),
+                        before.get(&k),
+                        "seed {seed} step {step}: key {n} in the snapshot"
+                    );
+                }
+                // The other comparisons land on keys other than the one asked
+                // for, so a filter has no say in them.
+                for _ in 0..50 {
+                    let probe = [many(rng.below(MANY)), vec![b'!']].concat();
+                    for how in [
+                        Comparison::Floor,
+                        Comparison::Ceiling,
+                        Comparison::Lower,
+                        Comparison::Higher,
+                    ] {
+                        let got = db.get(&probe, how).await.expect("get");
+                        assert_eq!(
+                            got.map(|f| (f.key, f.value)),
+                            expected(&model, &probe, how),
+                            "seed {seed} step {step}: {how:?} of {probe:02x?}"
+                        );
+                    }
+                }
+            }
+            drop(snapshot);
+
+            // Rarely, so that a memtable grows past several filters.
+            match step % 80 {
+                39 => {
+                    drop(db);
+                    db = roble::open_with(&env, &dir, options())
+                        .await
+                        .expect("reopen");
+                }
+                79 => {
+                    db.flush().await.expect("flush");
+                }
+                _ => {}
+            }
+        }
+    }
+}

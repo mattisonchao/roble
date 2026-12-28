@@ -170,6 +170,8 @@ pub struct Memtable {
     /// arena at once and the buffer is free again for the next.
     key: Vec<u8>,
     /// The user keys of its entries, for the lookups of keys it does not hold.
+    /// Not in [`Memtable::bytes`], which leaves out the records' headers and
+    /// links too: it is one to two bytes an entry, and they are some twenty.
     filter: MemFilter,
 }
 
@@ -550,12 +552,32 @@ impl Memtable {
 
     /// Adds the entry of the record at `me` to the filter, which is made again
     /// from every entry when it has no room for one more.
+    ///
+    /// Making it again visits every record while a write waits, some 30 ms at
+    /// the 260,000 entries of a 64 MiB memtable. So it doubles only while the
+    /// memtable is small, and past [`GROW_TO_BUDGET_PAST`] it goes at once to
+    /// what the arena will hold ([`Memtable::whole`]), as the arena does.
+    ///
+    /// A memtable with no budget has none. It is a batch's index, whose lookups
+    /// do not ask a filter, or that of a store whose budget is more than an arena
+    /// holds ([`Memtable::with_budget`]), which says nothing of how large to make
+    /// it.
     fn remember(&mut self, me: u32) {
+        if self.budget == 0 {
+            return;
+        }
         let mut filter = std::mem::take(&mut self.filter);
         if filter.fits(self.count) {
             filter.add(self.user_key(me));
         } else {
-            filter = MemFilter::for_entries(self.count);
+            // One more than there are, so that a full one doubles
+            let mut entries = self.count + 1;
+            if self.arena.len() > GROW_TO_BUDGET_PAST {
+                let whole = self.whole() as u128;
+                let projected = self.count as u128 * whole / self.arena.len() as u128;
+                entries = entries.max(projected as usize);
+            }
+            filter = MemFilter::for_entries(entries);
             let mut at = self.link(NIL, 0);
             while at != NIL {
                 filter.add(self.user_key(at));
@@ -1098,7 +1120,7 @@ mod tests {
 
     #[test]
     fn the_filter_knows_every_entry_as_the_memtable_grows() {
-        let mut t = Memtable::new(1);
+        let mut t = Memtable::with_budget(1, MEMTABLE_SIZE as usize);
         let user = |i: u64| format!("key-{:06}", i * 7919 % 100_003).into_bytes();
         for i in 0..5000 {
             let kind = if i % 3 == 0 { Kind::Delete } else { Kind::Set };
@@ -1113,5 +1135,40 @@ mod tests {
             .filter(|i| t.may_contain(format!("other-{i}").as_bytes()))
             .count();
         assert!(wrong < 250, "{wrong} of 5000");
+    }
+
+    /// Making the filter again visits every record, and a write waits for it.
+    /// Past the arena's first megabyte that happens once, however large the
+    /// budget, and never for a batch's index.
+    #[test]
+    fn a_large_memtable_makes_its_filter_again_only_once() {
+        for budget in [4 << 20, 32 << 20] {
+            let mut t = Memtable::with_budget(1, budget);
+            let mut index = Memtable::new(1);
+            let mut made = Vec::new();
+            let mut i = 0;
+            while t.bytes() < budget {
+                let user = format!("key-{:08}", i * 7919 % 100_000_007);
+                let k = key::encode(user.as_bytes(), i + 1, Kind::Set);
+                let before = t.filter.lines();
+                t.insert(&k, &[b'v'; 100]).expect("insert");
+                if t.filter.lines() != before && t.arena.len() > GROW_TO_BUDGET_PAST {
+                    made.push(t.len());
+                }
+                if i < 5000 {
+                    index.insert(&k, b"value").expect("insert");
+                }
+                i += 1;
+            }
+            assert_eq!(
+                made.len(),
+                1,
+                "made again at {made:?} of {} entries",
+                t.len()
+            );
+            // Two bytes an entry, and an eighth for the arena past the budget
+            assert!(t.filter.lines() * 64 <= 3 * t.len(), "{}", t.filter.lines());
+            assert_eq!(index.filter.lines(), 0, "a batch's index has a filter");
+        }
     }
 }

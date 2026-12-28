@@ -841,6 +841,10 @@ get by stopping at the first source that has the key, here from the sequence
 numbers rather than from the order the sources are searched in. It is the
 whole difference for a key that is read because it was just written: YCSB A
 in cache ran 1.75x faster for it, and B 1.33x (`bench/`, one core and 512 MiB).
+**A key a memtable does not hold** is most often told from a Bloom filter of its
+user keys, without searching the skiplist, as RocksDB's
+`memtable_whole_key_filtering` does. Range deletions are not in the filter and
+are looked at before it, and the four ordered comparisons do not ask it.
 **Nor is a table searched that a covering range tombstone makes too old.** The
 lookup takes the newest tombstone covering the key from the memtables, and
 then from each table it opens, newest first and before that table's filter;
@@ -1930,6 +1934,14 @@ the memtable holds; and below a megabyte nothing changes, so an idle store's
 memtable — Oxia runs hundreds — is not handed its budget for a few writes.
 With the benchmark's own samples made smaller as well, roble's peak in YCSB A
 and F in cache went from 47–68 MiB over RocksDB's to within 3 (`bench/`).
+
+**A memtable's filter is sized the same way.** There is none below 512 entries,
+nor for a budget of 4 GiB or more, which counts as none. It is made again, twice
+as large, while the arena is under a megabyte, and then once more at what the
+arena will hold. Making it again visits every record while a write waits:
+doubled all the way, it stopped one write into a 64 MiB memtable of random keys
+for some 30 ms. It takes one to two bytes an entry, and like the records'
+headers and links it is not counted in the budget.
 
 **All it will hold is more than the budget**, because the budget counts keys
 and values and the arena also holds every record's header and links, about
