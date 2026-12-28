@@ -529,6 +529,9 @@ pub(crate) trait View<F: Fs> {
         for held in self.memtables_each() {
             let memtable = held.borrow();
             covered = covered.max(covering_seq(memtable.tombstones(), user, seq));
+            if !memtable.may_contain(user) {
+                continue;
+            }
             let mut cursor = memtable.cursor();
             cursor.seek_ge(&memtable, target)?;
             while cursor.is_valid() {
