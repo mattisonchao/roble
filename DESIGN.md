@@ -2311,6 +2311,23 @@ a reader or a writer on the same core waits a slice rather than a merge. The
 unit is entries and not time, because §10 keeps a store off the clock, and a
 job that yielded on a timer would stop a seeded run replaying.
 
+The default unit is 512 entries. A merge costs about 150 ns an entry and 0.2 ns
+for each byte of it on a core of an Apple M-series machine, and the largest
+part of that is compressing the output: 85 us a slice with values of 64 bytes.
+It was 4,096, which took 0.65 ms there and **4 to 8 ms** on a busy server of
+2 x86 vCPUs. Yielding eight times as often costs a merge nothing that could be
+measured. Two things keep a slice near its unit's worth of work:
+
+- **An entry counts one more for each 512 bytes of its key and value.** Counted
+  as one, 4,096 entries of compressible 4 KiB values were a slice of up to
+  4.8 ms. Values that do not compress were bounded already, by the write each
+  mebibyte of output waits for.
+- **The output's Bloom filter is built in slices too**, 32 of its keys to an
+  entry of the unit. Its size depends on how many keys the table holds, so it
+  is built once the last is in, and in one piece that was 0.3 ms for the
+  100,000 records of 64 bytes in an 8 MiB table and 7 ms for the million in a
+  deep level's.
+
 **The walk of the memtable a flush writes out is paced by the same unit**, and
 for the same reason once a flush runs beside the writes rather than inside
 one. A 64 MiB memtable is a few hundred thousand entries to read and encode,
