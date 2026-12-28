@@ -222,3 +222,35 @@ async fn a_destroyed_database_stays_gone_after_a_crash() {
         .await
         .expect_err("a destroyed directory is not a database, after a crash either");
 }
+
+/// The block cache may outlive the store, and be another's too.
+#[compio::test]
+async fn destroy_gives_the_block_cache_its_room_back() {
+    let (env, dir) = load("db-reads").await;
+    let (other_env, other_dir) = load("db-reads").await;
+    let caches: Caches<SimFs> = Caches::new(1, DEFAULT_BLOCK_BYTES);
+    // A merge in either would drop the blocks of the tables it replaced
+    let options = || {
+        Options::new()
+            .disable_automatic_compactions(true)
+            .caches(caches.clone())
+    };
+    let db = roble::open_with(&env, &dir, options()).await.expect("open");
+    let other = roble::open_with(&other_env, &other_dir, options())
+        .await
+        .expect("open");
+    let read = async |db: &roble::Db<SimFs>| {
+        let mut scan = db.range(..).expect("scan");
+        scan.first().await.expect("first");
+        while scan.is_valid() {
+            scan.next().await.expect("next");
+        }
+    };
+    read(&other).await;
+    let others = caches.blocks_held();
+    read(&db).await;
+    assert!(caches.blocks_held() > others, "the store's reads were held");
+
+    db.destroy().await.expect("destroy");
+    assert_eq!(caches.blocks_held(), others, "the other store's stay");
+}

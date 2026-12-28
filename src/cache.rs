@@ -531,6 +531,39 @@ impl<K: Eq + Hash + Clone, V: Clone> S3Fifo<K, V> {
         self.which = which;
     }
 
+    /// Drops every entry whose key `gone` picks, because what it described is
+    /// gone. Not an eviction, and not counted as one, as
+    /// [`Clock::remove`] is not.
+    ///
+    /// One pass over the slots, and one over the queues if it found any. The
+    /// ghost keeps the keys it has: they are outside the budget, and leave it
+    /// in their turn.
+    pub fn remove_where(&mut self, gone: impl Fn(&K) -> bool) {
+        let held = self.index.len();
+        for (at, slot) in self.slots.iter_mut().enumerate() {
+            if let Some(queued) = slot.take_if(|queued| gone(&queued.key)) {
+                self.index.remove(&queued.key);
+                self.free.push(at);
+            }
+        }
+        if self.index.len() == held {
+            return;
+        }
+        let slots = &self.slots;
+        for (queue, used) in [
+            (&mut self.small, &mut self.small_used),
+            (&mut self.main, &mut self.main_used),
+        ] {
+            *used = 0;
+            queue.retain(|&at| {
+                let queued = slots[at].as_ref();
+                *used += queued.map_or(0, |queued| queued.cost);
+                queued.is_some()
+            });
+        }
+        self.usage_changed();
+    }
+
     /// How many entries it holds.
     pub fn len(&self) -> usize {
         self.index.len()
@@ -860,6 +893,23 @@ impl<F: Fs> Caches<F> {
             .remove(&TableKey { store, file_num });
     }
 
+    /// Drops the blocks of those of one store's tables that `gone` picks.
+    ///
+    /// What the obsolete sweep calls for the tables it is about to delete. No
+    /// lookup asks for their blocks again, and the block cache would keep them
+    /// until it is full, which on a store that is written to is most of what
+    /// it held. Pebble drops them at the same point (`EvictFile`).
+    ///
+    /// **It looks at every block held** rather than keep a list of them for
+    /// each table, as Pebble does. A list would cost something at every miss,
+    /// and this costs a sweep that deletes tables one walk of the cache's
+    /// slots, however many tables go.
+    pub(crate) fn forget_blocks(&self, store: u64, gone: impl Fn(u64) -> bool) {
+        self.blocks
+            .borrow_mut()
+            .remove_where(|key| key.store == store && gone(key.file_num));
+    }
+
     /// How many tables are held open, against the `open_tables` budget
     /// [`Caches::new`] was given.
     pub fn tables_held(&self) -> usize {
@@ -900,6 +950,54 @@ mod tests {
         assert!(summarized(&held), "a seek made no summary");
         let (_, again) = held.searchable().expect("a block");
         assert!(std::ptr::eq(first, again), "the second seek made another");
+    }
+
+    #[test]
+    fn removed_blocks_give_their_bytes_back() {
+        let mut c = S3Fifo::new(1000);
+        c.insert(1, "one", 100);
+        c.insert(2, "two", 200);
+        c.remove_where(|&key| key == 1);
+        c.remove_where(|&key| key == 9);
+        assert_eq!((c.get(&1), c.get(&2)), (None, Some("two")));
+        assert_eq!((c.used(), c.len()), (200, 1));
+        c.insert(1, "again", 300);
+        assert_eq!((c.get(&1), c.used()), (Some("again"), 500));
+    }
+
+    /// Whatever is removed and evicted, the bytes are those of the entries,
+    /// and every slot is either free or in one queue.
+    #[test]
+    fn removals_among_evictions_keep_the_accounting() {
+        let mut c = S3Fifo::new(20_000);
+        let mut rng = 7u64;
+        let mut next = |n: u64| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng % n
+        };
+        let cost = |key: u64| 50 + (key % 7) as usize * 10;
+        for step in 0..100_000 {
+            let key = next(600);
+            match next(40) {
+                0 => {
+                    c.remove_where(|k| k % 20 == key % 20);
+                    assert!(c.index.keys().all(|k| k % 20 != key % 20));
+                }
+                1..15 => assert!(c.get(&key).is_none_or(|v| v == key)),
+                _ => c.insert(key, key, cost(key)),
+            }
+            let of = |queue: &VecDeque<usize>| -> usize {
+                let queued = queue.iter().map(|&at| c.slots[at].as_ref().expect("held"));
+                queued.map(|queued| cost(queued.key)).sum()
+            };
+            assert_eq!(c.small_used, of(&c.small), "after step {step}");
+            assert_eq!(c.main_used, of(&c.main), "after step {step}");
+            assert!(c.used() <= 20_000);
+            assert_eq!(c.small.len() + c.main.len(), c.len());
+            assert_eq!(c.slots.len(), c.free.len() + c.len());
+        }
     }
 
     #[test]

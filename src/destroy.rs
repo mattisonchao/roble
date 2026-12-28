@@ -49,7 +49,8 @@
 //! **The readers go before the names.** A reader is an open file, and a
 //! filesystem reclaims nothing while one is open, so a destroy that left the
 //! table cache holding readers would free the names and not the space.
-//! `crate::obsolete` lets go at exactly this point and for this reason.
+//! `crate::obsolete` lets go at exactly this point and for this reason. The
+//! blocks in the block cache go too, which other stores may be sharing.
 //!
 //! **The directory itself stays**, empty. roble was handed a path, and `Fs`
 //! has no way to remove a directory — Pebble's `vfs.FS` has one, but a method
@@ -95,6 +96,7 @@ impl<F: Fs> Db<F> {
         for file_num in self.readers().open() {
             self.forget_reader(file_num);
         }
+        self.forget_blocks(|_| true);
 
         let mut removed = Vec::with_capacity(names.len());
         for name in names {

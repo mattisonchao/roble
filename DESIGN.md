@@ -1592,6 +1592,12 @@ adds what a cache in front of the page cache needs:
 - Main is a FIFO with reinsertion: a block read since it last reached the end
   goes round again with one hit fewer, counting up to three, and one not read
   leaves.
+- The blocks of a table leave when the obsolete sweep deletes it (§5), as
+  Pebble's do. Nothing looks them up again, and a cache under its budget
+  evicts nothing. The sweep walks the whole cache for them, once however many
+  tables it deletes, so that a miss keeps no list of a table's blocks: 6 µs at
+  the default 32 MiB, and 0.3 ms at 2 GiB, for a table of 128 blocks, without
+  the freeing of the blocks themselves.
 - A scan's read-ahead holds every block of its window, held or not. A block
   held already stays where it is, with its hits.
 
