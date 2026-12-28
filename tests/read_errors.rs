@@ -354,6 +354,61 @@ async fn a_lookup_that_meets_a_failed_read_fails_and_the_next_one_is_right() {
     holds(&db, &model, "after every lookup").await;
 }
 
+/// The same through an indexed batch, whose lookups go through the same buffer
+/// and the same kept scan, with the batch merged in.
+#[compio::test]
+async fn a_lookup_through_a_batch_that_meets_a_failed_read_fails_and_the_next_one_is_right() {
+    let (env, db, mut model) = build().await;
+    let mut batch = db.indexed_batch();
+    batch.put(b"k002", b"from the batch").expect("put");
+    model.insert(b"k002".to_vec(), b"from the batch".to_vec());
+    batch.delete(b"k050").expect("delete");
+    model.remove(b"k050".as_slice());
+    batch.delete_range(b"k089", b"k096").expect("delete range");
+    model.retain(|k, _| k.as_slice() < b"k089".as_slice() || k.as_slice() >= b"k096".as_slice());
+
+    let mut tally = Tally::default();
+    let mut buf = GetBuf::new();
+    for probe in PROBES {
+        for how in COMPARISONS {
+            // Until there is no read left to fail.
+            for n in 1.. {
+                env.sim().fail_at(n);
+                let first = batch.get_into(probe.as_bytes(), how, &mut buf).await;
+                env.sim().stop_failing();
+                let failed = first.is_err();
+                match first {
+                    Ok(found) => {
+                        let got = found.then(|| (buf.key().to_vec(), buf.value().to_vec()));
+                        let want = answer(&model, probe.as_bytes(), how);
+                        assert!(
+                            got == want,
+                            "{how:?} {probe}, {n}: a wrong answer, no error"
+                        );
+                    }
+                    Err(e) => tally.saw("lookup", &e),
+                }
+                for again in COMPARISONS {
+                    let found = batch
+                        .get_into(probe.as_bytes(), again, &mut buf)
+                        .await
+                        .expect("nothing failing");
+                    let got = found.then(|| (buf.key().to_vec(), buf.value().to_vec()));
+                    assert!(
+                        got == answer(&model, probe.as_bytes(), again),
+                        "{again:?} {probe} after {how:?} failed at read {n}: answered {:?}",
+                        got.map(|(k, _)| show(&k))
+                    );
+                }
+                if !failed {
+                    break;
+                }
+            }
+        }
+    }
+    tally.require(&["lookup open", "lookup read"]);
+}
+
 /// One call on a scan.
 #[derive(Clone, Copy, Debug)]
 enum Move {

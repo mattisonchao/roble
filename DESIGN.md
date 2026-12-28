@@ -1076,6 +1076,14 @@ unopened as too old, the same parked scan — and once warm allocates nothing
 under any comparison, found or not (`tests/allocations.rs`). `Snapshot::get`
 is that read into a buffer of its own.
 
+**So is a lookup through an indexed batch.** Oxia reads each key through its
+batch before writing it, a lookup a write, and `IndexedBatch::get_into` takes
+the same kept `GetBuf`. An `Equal` asks the batch's index first, which is
+exact, and the store only when the batch says nothing. The ordered comparisons
+are the store's, with the index merged into the parked scan as one more
+memtable. Once warm neither allocates, whether the batch, the store or neither
+has the key.
+
 The prefix itself is not roble's. Oxia's goes through its own key encoder,
 which can map one prefix to several ranges, and a plain byte prefix is the
 range `[p, p+1)`. roble offers the view and the range; the bounds are the
@@ -2579,7 +2587,7 @@ The Oxia mapping, so the surface is complete rather than approximately right:
 |---|---|
 | `NewWriteBatch`, `Put`, `Delete`, `DeleteRange`, `Commit` | `db.indexed_batch()`, `put`, `delete`, `delete_range`, `commit` |
 | `PutMarshalable` | `put_with(key, len, \|buf\| …)` |
-| batch `Get`, `FindLower`, `KeyRangeScan`, `RangeScan` | indexed batch iterators (§6) |
+| batch `Get`, `FindLower`, `KeyRangeScan`, `RangeScan` | `get` or `get_into`, and `range`, on the indexed batch (§6) |
 | batch `Count`, `Size`, `Checksum` | `count`, `len`, `as_bytes` — the Pebble repr, so a checksum over it matches Go |
 | `Get` with `ComparisonType` | `get` with `Comparison` |
 | `KeyRangeScan`, `RangeScan`, `KeyRangeScanReverse` | `range`, stepped with `first`/`next`, or `last`/`prev` for reverse |

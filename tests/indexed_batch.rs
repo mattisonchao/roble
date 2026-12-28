@@ -727,3 +727,102 @@ async fn a_scan_does_not_see_a_range_deletion_its_batch_is_given_after_it_was_ma
         "a scan made now sees it gone"
     );
 }
+
+/// One `GetBuf` handed back on every call answers as the model does, and
+/// never with an earlier call's key or value, whoever answered that one.
+///
+/// The buffer goes from one batch to another and to the store between them,
+/// and each batch is written to between lookups: the buffer keeps a scan,
+/// which was over whatever the last lookup read and saw as far into its batch
+/// as there was then.
+#[compio::test]
+async fn one_buffer_serves_two_batches_and_the_store_in_turn() {
+    let (env, dir) = load("db-reads").await;
+    let db = roble::open(&env, &dir).await.expect("open");
+    let store = store_contents(&db).await;
+    let keys: Vec<Vec<u8>> = store.keys().cloned().collect();
+    let last = keys.len() - 1;
+
+    let mut probes = keys.clone();
+    probes.extend(keys.iter().map(|k| [k.as_slice(), b"\0"].concat()));
+    probes.extend([Vec::new(), b"\0first".to_vec(), b"zzz-last".to_vec()]);
+
+    let (mut batch, mut model) = (db.indexed_batch(), store.clone());
+    // Fewer entries than the other holds, so that how far a scan sees into
+    // one is wrong for the other. It hides everything the store has.
+    let mut other = db.indexed_batch();
+    other
+        .delete_range(b"", &[0xff; 8])
+        .expect("delete everything");
+    let nothing = Model::new();
+
+    let mut buf = roble::GetBuf::new();
+    for step in 0..7 {
+        match step {
+            0 => {}
+            1 => {
+                for key in [&b"\0first"[..], b"zzz-last", &keys[3]] {
+                    batch.put(key, b"from the batch").expect("put");
+                    model.insert(key.to_vec(), b"from the batch".to_vec());
+                }
+            }
+            // One of the store's, and one of the batch's own.
+            2 => {
+                for key in [&keys[2], &keys[3]] {
+                    batch.delete(key).expect("delete");
+                    model.remove(key);
+                }
+            }
+            3 => {
+                batch.delete_range(&keys[5], &keys[9]).expect("delete");
+                model.retain(|k, _| *k < keys[5] || *k >= keys[9]);
+            }
+            // Back inside the deleted range, and empty: a hit all the same.
+            4 => {
+                batch.put(&keys[7], b"").expect("put");
+                model.insert(keys[7].clone(), Vec::new());
+            }
+            // Both ends of the store, for a floor and a ceiling to pass.
+            5 => {
+                batch.delete(&keys[0]).expect("delete");
+                batch.delete(&keys[last]).expect("delete");
+                model.remove(&keys[0]);
+                model.remove(&keys[last]);
+            }
+            _ => {
+                batch.delete_range(b"", &[0xff; 8]).expect("delete");
+                model.clear();
+            }
+        }
+        for probe in &probes {
+            for how in [
+                Comparison::Equal,
+                Comparison::Floor,
+                Comparison::Ceiling,
+                Comparison::Lower,
+                Comparison::Higher,
+            ] {
+                for who in ["other batch", "batch", "store", "batch again"] {
+                    let (found, model) = match who {
+                        "other batch" => (other.get_into(probe, how, &mut buf).await, &nothing),
+                        "store" => (db.get_into(probe, how, &mut buf).await, &store),
+                        _ => (batch.get_into(probe, how, &mut buf).await, &model),
+                    };
+                    let found = found.expect("get_into");
+                    let want = expect(model, probe, how);
+                    assert_eq!(
+                        found,
+                        want.is_some(),
+                        "{who}, step {step}: {how:?} {probe:02x?}"
+                    );
+                    // Compared on a miss as well, when both must be empty.
+                    assert_eq!(
+                        (buf.key().to_vec(), buf.value().to_vec()),
+                        want.unwrap_or_default(),
+                        "{who}, step {step}: {how:?} {probe:02x?}"
+                    );
+                }
+            }
+        }
+    }
+}
