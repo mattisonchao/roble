@@ -1686,6 +1686,12 @@ impl<F: Fs> Db<F> {
             .forget_table(self.store.store_id, file_num);
     }
 
+    /// Drops the blocks of those of this store's tables that `gone` picks from
+    /// the block cache.
+    pub(crate) fn forget_blocks(&self, gone: impl Fn(u64) -> bool) {
+        self.store.caches.forget_blocks(self.store.store_id, gone);
+    }
+
     /// The tables the compaction underway is reading (§9).
     pub(crate) fn compacting(&self) -> &crate::change::Compacting {
         &self.store.compacting

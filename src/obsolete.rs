@@ -407,9 +407,30 @@ impl<F: Fs> Db<F> {
         // which the permit cannot speak for because the compaction writes
         // them without it (§9, `Pending`).
         in_use.extend(self.pending().tables());
+        self.forget_blocks_of(&names, &live, &in_use);
         let removed = remove_obsolete(self.fs(), &self.store.dir, &names, &live, &in_use).await?;
         self.forget_markers(&removed);
         Ok(removed)
+    }
+
+    /// Drops the blocks of the tables this sweep is about to delete from the
+    /// block cache.
+    ///
+    /// Here and not where the table cache's reader is let go of: a scan may
+    /// still be reading a table then, and holding blocks of it, and the table
+    /// cache may have evicted its reader long before. Of a table about to be
+    /// deleted no reader is left, so none of its blocks comes back.
+    fn forget_blocks_of(&self, names: &[String], live: &Live, in_use: &BTreeSet<u64>) {
+        let gone: BTreeSet<u64> = names
+            .iter()
+            .filter(|name| is_obsolete(name, live))
+            .filter_map(|name| files::parse_filename(name))
+            .filter(|p| p.file_type == FileType::Table && !in_use.contains(&p.file_num))
+            .map(|p| p.file_num)
+            .collect();
+        if !gone.is_empty() {
+            self.forget_blocks(|file_num| gone.contains(&file_num));
+        }
     }
 
     /// Lets go of the table cache's readers for tables the version no longer

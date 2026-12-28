@@ -419,37 +419,93 @@ fn forgetting_an_entry_gives_its_room_back() {
     );
 }
 
+/// Writes 500 records of 1,000 bytes, every one of them `value`, and flushes.
+async fn write_round(db: &roble::Db<SimFs>, value: u8) {
+    for i in 0..500 {
+        let key = format!("key-{i:04}").into_bytes();
+        db.put(&key, &vec![value; 1000]).await.expect("put");
+    }
+    db.flush().await.expect("flush");
+}
+
+/// The same records written over and over: each round's table replaces the one
+/// before, which was read and so has its blocks in the cache. Nothing looks
+/// those up again, and with room left in the budget nothing evicts them, so
+/// the cache held every round's until it was full.
+///
+/// With one open table as with any number: the blocks go whether or not the
+/// table cache still holds the reader that brought them in.
 #[compio::test]
 async fn a_deleted_tables_blocks_leave_the_cache_with_it() {
-    // The same keys written over and over: each round's table replaces the one
-    // before, which was read and so has its blocks in the cache. Nothing looks
-    // those up again, and with room left in the budget nothing evicts them, so
-    // the cache held every round's until it was full.
+    let round_bytes = 500 * 1000;
+    for open_tables in [DEFAULT_OPEN_TABLES, 1] {
+        let env = SimEnv::new();
+        let caches: Caches<SimFs> = Caches::new(open_tables, 64 << 20);
+        let options = Options::new()
+            .create_if_missing(true)
+            .caches(caches.clone());
+        let db = roble::open_with(&env, "/db", options)
+            .await
+            .expect("create");
+        for round in 0..20u8 {
+            write_round(&db, round).await;
+            while !db.compact_once().await.expect("compact").is_empty() {}
+            db.remove_obsolete_files().await.expect("sweep");
+            for i in 0..500 {
+                let key = format!("key-{i:04}").into_bytes();
+                let found = db.get(&key, Comparison::Equal).await.expect("get");
+                assert_eq!(found.expect("there").value, vec![round; 1000]);
+            }
+        }
+        let held = caches.block_bytes_held();
+        assert!(held >= round_bytes, "the live table was read: {held} bytes");
+        // L0 may keep a few rounds that no compaction was due for yet
+        assert!(
+            held < 6 * round_bytes,
+            "{held} bytes held for {round_bytes} bytes of records, with \
+             {open_tables} open tables"
+        );
+    }
+}
+
+/// A scan goes on reading a table that a compaction has replaced, and the
+/// cache goes on holding its blocks. They leave with the file, at the first
+/// sweep after the scan.
+#[compio::test]
+async fn blocks_a_scan_read_from_a_replaced_table_leave_with_it() {
     let env = SimEnv::new();
-    let dir = PathBuf::from("/db");
     let caches: Caches<SimFs> = Caches::new(DEFAULT_OPEN_TABLES, 64 << 20);
-    let db = roble::open_with(&env, &dir, Options::new().create_if_missing(true).caches(caches.clone()))
+    let options = Options::new()
+        .create_if_missing(true)
+        .disable_automatic_compactions(true)
+        .caches(caches.clone());
+    let db = roble::open_with(&env, "/db", options)
         .await
         .expect("create");
-    let key = |i: u32| format!("key-{i:04}").into_bytes();
-    let round_bytes = 500 * 1000;
-    for round in 0..20u8 {
-        for i in 0..500 {
-            db.put(&key(i), &vec![round; 1000]).await.expect("put");
-        }
-        db.flush().await.expect("flush");
-        while !db.compact_once().await.expect("compact").is_empty() {}
-        db.remove_obsolete_files().await.expect("sweep");
-        for i in 0..500 {
-            let found = db.get(&key(i), Comparison::Equal).await.expect("get");
-            assert_eq!(found.expect("there").value, vec![round; 1000]);
-        }
+    write_round(&db, 1).await;
+    let mut scan = db.range(..).expect("scan");
+    scan.first().await.expect("first");
+
+    write_round(&db, 2).await;
+    let replaced: Vec<u64> = db
+        .versions()
+        .version
+        .table_file_nums()
+        .into_iter()
+        .collect();
+    db.compact(0, &replaced).await.expect("compact");
+    let before = caches.blocks_held();
+    let mut read = 0;
+    while scan.is_valid() {
+        assert_eq!(scan.value(), vec![1; 1000]);
+        read += 1;
+        scan.next().await.expect("next");
     }
-    let held = caches.block_bytes_held();
-    assert!(held >= round_bytes, "the live table was read: {held} bytes");
-    // L0 may keep a few rounds that no compaction was due for yet
-    assert!(
-        held < 6 * round_bytes,
-        "{held} bytes held for {round_bytes} bytes of records"
-    );
+    assert_eq!(read, 500);
+    assert!(caches.blocks_held() > before, "the scan's blocks were held");
+
+    drop(scan);
+    db.remove_obsolete_files().await.expect("sweep");
+    // Only the compaction has touched the table that is left
+    assert_eq!(caches.blocks_held(), 0);
 }
