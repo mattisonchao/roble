@@ -339,6 +339,85 @@ async fn a_reverse_seek_keeps_the_deletion_of_the_table_it_stepped_back_out_of()
     walk(&db, &groups, "seed 509").await;
 }
 
+/// A scan going backward that waits at the table before a split inside a
+/// range deletion keeps the deletion while an older one below hides a key.
+///
+/// The layout `compat/differential` met in a checkpoint Go Pebble took (seed
+/// 1798503072), cut down. L5 and L6 are both split at `k0404`, each inside a
+/// range deletion: L5's second table starts there with a fragment of the newer
+/// one, to `k0409`, and L6's with a fragment of the older, to `k0419`. `k0404`
+/// and `k0406` were written between the two.
+///
+/// Stepping back below `k0446`, L5 has left its second table's keys and
+/// waits at the first's bound, the exclusive sentinel at `k0404`, still
+/// holding the second for its fragment. L6's `k0410` is hidden by L6's own
+/// deletion, whose span starts at `k0404`, and the skip past it took L5 for
+/// a level inside the span: there was no table between the sentinel and the
+/// span's start to say otherwise. It opened the first table, L5's fragment
+/// went out of reach, and `k0406` and `k0404` came back.
+#[compio::test]
+async fn a_skip_past_an_older_deletion_keeps_the_newer_one_of_a_level_waiting_at_its_start() {
+    let entry = |user: &str, kind, seq, value: &str| Entry {
+        user: user.as_bytes().to_vec(),
+        kind,
+        seq,
+        value: value.as_bytes().to_vec(),
+    };
+    let groups = vec![
+        (
+            Place::Level(5),
+            vec![
+                entry("k0350", Kind::Set, 1266, "new"),
+                entry("k0401", Kind::RangeDelete, 1279, "k0404"),
+            ],
+        ),
+        (
+            Place::Level(5),
+            vec![
+                entry("k0404", Kind::RangeDelete, 1279, "k0409"),
+                entry("k0446", Kind::Set, 1253, "new"),
+            ],
+        ),
+        (
+            Place::Level(6),
+            vec![
+                entry("k0218", Kind::Set, 0, "deep"),
+                entry("k0395", Kind::RangeDelete, 1050, "k0404"),
+            ],
+        ),
+        (
+            Place::Level(6),
+            vec![
+                entry("k0404", Kind::Set, 1228, "deleted"),
+                entry("k0404", Kind::RangeDelete, 1050, "k0419"),
+                entry("k0406", Kind::Set, 1216, "deleted"),
+                entry("k0410", Kind::Set, 0, "deleted before"),
+                entry("k0427", Kind::Set, 1038, "deep"),
+            ],
+        ),
+    ];
+    let (_env, db) = open_layout(&groups, u64::MAX).await;
+    db.check_levels().await.expect("the levels are in order");
+    for level in [5, 6] {
+        let tables = db.versions().version.level(level).to_vec();
+        assert!(
+            tables.len() == 2 && tables[0].largest_is_exclusive().expect("bound"),
+            "the layout should be two L{level} tables meeting at an exclusive bound"
+        );
+    }
+
+    let mut scan = db.range(..).expect("scan");
+    scan.last().await.expect("last");
+    let mut keys = Vec::new();
+    while scan.is_valid() {
+        keys.push(text(scan.key()));
+        scan.prev().await.expect("prev");
+    }
+    assert_eq!(keys, ["k0446", "k0427", "k0350", "k0218"]);
+
+    walk(&db, &groups, "seed 1798503072").await;
+}
+
 /// The keys `groups` leaves visible, with their values, worked out from its
 /// entries alone: a key's newest version, when it is a SET and no range
 /// deletion numbered above it covers it.

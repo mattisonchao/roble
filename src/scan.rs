@@ -1565,10 +1565,19 @@ impl<F: Fs> Scan<F> {
                 continue;
             }
             // The span's end is outside it: a level there, or waiting at a
-            // table that starts there, holds nothing the deletion hides.
+            // table that starts there, holds nothing the deletion hides. Nor
+            // does one waiting, going backward, at a table that ends at the
+            // exclusive sentinel at the span's start: it is past the span
+            // already. Moved on to that table it would let go of the one it
+            // left, which can start at the same key with a newer deletion,
+            // and what only that one hides would come back.
             let inside = {
-                let user = InternalKey::decode(level.key())?.user_key;
-                self.covering.start.as_slice() <= user && user < self.covering.end.as_slice()
+                let k = InternalKey::decode(level.key())?;
+                let start = self.covering.start.as_slice();
+                let ends_at_start = k.user_key == start
+                    && k.seq_num == key::SEQ_NUM_MAX
+                    && k.kind == Kind::RangeDelete;
+                start <= k.user_key && k.user_key < self.covering.end.as_slice() && !ends_at_start
             };
             if inside
                 && level
