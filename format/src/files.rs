@@ -163,6 +163,16 @@ pub fn parse_filename(name: &str) -> Option<ParsedName> {
     }
 }
 
+/// Whether `name` is one a database gives its files, rather than a file its
+/// caller keeps beside them.
+///
+/// [`parse_filename`] leaves out two: the markers, which [`parse_marker`]
+/// reads, and `CURRENT`, which names the MANIFEST of a database written before
+/// there were markers.
+pub fn is_database_file(name: &str) -> bool {
+    name.starts_with("marker.") || name == "CURRENT" || parse_filename(name).is_some()
+}
+
 /// Parses a file number the way Pebble's `ParseDiskFileNum` does: base ten,
 /// and leading zeros are fine because that is how they are written.
 fn parse_file_num(s: &str) -> Option<u64> {
@@ -376,6 +386,24 @@ mod tests {
         for (name, want) in cases {
             let got = parse_filename(name).map(|p| (p.file_type, p.file_num));
             assert_eq!(got, *want, "parsing {name:?}");
+        }
+    }
+
+    #[test]
+    fn a_databases_files_are_told_from_its_callers() {
+        for name in [
+            "LOCK",
+            "MANIFEST-000001",
+            "000007.sst",
+            "CURRENT",
+            "marker.manifest.000001.MANIFEST-000001",
+            // A marker no one can read is still a marker.
+            "marker.manifest",
+        ] {
+            assert!(is_database_file(name), "{name:?}");
+        }
+        for name in ["oxia-key-encoding-format", "README", "000007.sst.bak"] {
+            assert!(!is_database_file(name), "{name:?}");
         }
     }
 
