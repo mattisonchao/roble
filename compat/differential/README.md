@@ -96,6 +96,13 @@ and by Pebble's runner calling `Flush` first, as Oxia does before it takes
 one: Pebble's checkpoint copies only tables then. A `cpcheck` in such a turn
 flushes the checkpoint's store before it closes it, for its puts to last.
 
+Pebble's runner also flushes first, WAL or none, when Pebble has written no
+MANIFEST since it opened the store. Its checkpoint copies as much of the
+MANIFEST as it has written itself, so that one would come out empty, and
+Pebble refuses to open it as malformed (v2.1.7). That takes a store whose
+directory has no log to replay, which is what roble leaves once it has flushed
+with the WAL off; `harness/differential` has a test of it.
+
 Beside the map, each engine checks the order its store keeps: what lies above
 is newer than what it overlaps below. Compactions rely on that order, and so do
 both engines' scans, which pass over the keys a range deletion covers in the

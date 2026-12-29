@@ -54,6 +54,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -619,7 +620,7 @@ func main() {
 	// engine opens next is what this one left, through the page cache, and a
 	// machine crash is not the subject (SimFs is).
 	arm(-1)
-	db, err := pebble.Open(dir, opts)
+	db, manifest, err := openStore(dir, opts)
 	if err != nil {
 		fail(fmt.Errorf("segment %d: Pebble could not open what roble left: %w", segment, err))
 	}
@@ -703,18 +704,7 @@ func main() {
 			}
 			batch = nil
 		case "checkpoint":
-			// With the WAL off the memtable's writes are in nothing a
-			// checkpoint copies: flushed first, as Oxia flushes before it
-			// takes one.
-			if walOff {
-				err = db.Flush()
-			}
-			// The log flushed and synced first: a turn not killed writes
-			// without syncing, and a checkpoint taken without this may miss
-			// them.
-			if err == nil {
-				err = db.Checkpoint(checkpointDir(dir, o.args[0]), pebble.WithFlushedWAL())
-			}
+			err = takeCheckpoint(db, manifest, checkpointDir(dir, o.args[0]), walOff)
 		case "cpcheck":
 			err = cpcheck(opts, dir, o.args, hist.checkpoints, wo, walOff, at)
 		default:
@@ -743,6 +733,47 @@ func main() {
 	if err := db.Close(); err != nil {
 		fail(fmt.Errorf("segment %d: close: %w", segment, err))
 	}
+}
+
+// openStore opens the store in dir with opts, and returns beside it whether
+// Pebble has started a MANIFEST of its own since, which takeCheckpoint asks.
+// The listener is this store's alone: a cpcheck opens checkpoints with opts.
+func openStore(dir string, opts *pebble.Options) (*pebble.DB, *atomic.Bool, error) {
+	manifest := new(atomic.Bool)
+	opts = opts.Clone()
+	opts.EventListener = &pebble.EventListener{
+		ManifestCreated: func(info pebble.ManifestCreateInfo) {
+			if info.Err == nil {
+				manifest.Store(true)
+			}
+		},
+	}
+	db, err := pebble.Open(dir, opts)
+	return db, manifest, err
+}
+
+// takeCheckpoint writes a checkpoint of db into dst.
+//
+// Flushed first with the WAL off, since the memtable's writes are then in
+// nothing a checkpoint copies: Oxia flushes before it takes one.
+//
+// And flushed first when Pebble has not started a MANIFEST since it opened the
+// store, WAL or none. Its checkpoint copies as much of the MANIFEST as it has
+// itself written, and until its first edit that is nothing: the checkpoint
+// gets an empty MANIFEST, and Pebble then refuses to open it as malformed
+// (v2.1.7). Its open makes an edit when it replays a log, which any store
+// Pebble closed has, if an empty one. A store roble flushed with the WAL off
+// has none, so a checkpoint soon after opening one came out that way. A flush
+// makes an edit even with nothing to write.
+func takeCheckpoint(db *pebble.DB, manifest *atomic.Bool, dst string, walOff bool) error {
+	if walOff || !manifest.Load() {
+		if err := db.Flush(); err != nil {
+			return err
+		}
+	}
+	// The log flushed and synced first: a turn not killed writes without
+	// syncing, and a checkpoint taken without this may miss them.
+	return db.Checkpoint(dst, pebble.WithFlushedWAL())
 }
 
 // checkpointDir is where the checkpoint with this id goes: beside the store.

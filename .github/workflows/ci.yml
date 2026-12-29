@@ -67,6 +67,9 @@ jobs:
       - name: go vet
         working-directory: harness
         run: go vet ./...
+      - name: go test
+        working-directory: harness
+        run: go test ./...
       - name: go build
         working-directory: harness
         run: go build ./...
