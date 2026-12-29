@@ -158,8 +158,8 @@ pub(crate) async fn create<F: Fs>(fs: &F, dir: &Path, names: &[String]) -> Resul
     Ok(())
 }
 
-/// Whether `names` is what a creation that stopped before its manifest
-/// marker leaves, and nothing else.
+/// Whether the database files in `names` are what a creation that stopped
+/// before its manifest marker leaves, and nothing else.
 ///
 /// Only this creation's own files, by name — no table, no other log or
 /// MANIFEST, and the format marker at the iteration and value written above
@@ -169,6 +169,10 @@ pub(crate) async fn create<F: Fs>(fs: &F, dir: &Path, names: &[String]) -> Resul
 /// write. Anything a database grows beyond this, a table or a second log,
 /// is a name a creation never writes. Everything here is rewritten whole, so
 /// what the leftovers hold beyond their names does not matter.
+///
+/// A file no database owns ([`is_database_file`]) decides nothing: a caller
+/// may keep one of its own in the directory, as Oxia does, and a creation
+/// writes over none of them.
 async fn unfinished<F: Fs>(fs: &F, dir: &Path, names: &[String]) -> Result<bool> {
     let log = files::log_filename(LOG_NUM);
     let own = [
@@ -181,7 +185,10 @@ async fn unfinished<F: Fs>(fs: &F, dir: &Path, names: &[String]) -> Result<bool>
             &files::format_version_value(FORMAT_VERSION_PIN),
         ),
     ];
-    if !names.iter().all(|n| own.contains(n)) {
+    if names
+        .iter()
+        .any(|n| is_database_file(n) && !own.contains(n))
+    {
         return Ok(false);
     }
     if !names.contains(&log) {
@@ -193,6 +200,16 @@ async fn unfinished<F: Fs>(fs: &F, dir: &Path, names: &[String]) -> Result<bool>
     let len = disk.len().await;
     disk.close().await?;
     Ok(len? == 0)
+}
+
+/// Whether `name` is one a database gives its files, rather than a file its
+/// caller keeps beside them.
+///
+/// [`files::parse_filename`] leaves out two: the markers, which have a parser
+/// of their own, and `CURRENT`, which names the MANIFEST of a database
+/// written before there were markers.
+fn is_database_file(name: &str) -> bool {
+    name.starts_with("marker.") || name == "CURRENT" || files::parse_filename(name).is_some()
 }
 
 /// Writes `bytes` to a new file and makes both the bytes and the name
