@@ -94,6 +94,12 @@ use crate::version::VersionSet;
 /// made and wrote one key to.
 const SEQ_NUM_START: u64 = 10;
 
+/// The highest number a store may hand out next when it opens to write: half
+/// of what a `u64` holds, so that no number it hands out after can overflow,
+/// and nothing that takes one has to check. A store creating a million files
+/// a second is 292,000 years short of it.
+const MAX_NEXT_FILE_NUM: u64 = u64::MAX / 2;
+
 /// An open database: its directory locked, its MANIFEST and logs replayed.
 ///
 /// Made by [`open`], [`open_with`] or [`open_read_only`]. Close it with
@@ -445,7 +451,19 @@ async fn open_dir<E: Env>(
         .map(|p| p.file_num)
         .chain([versions.min_unflushed_log_num]);
     for file_num in spent {
-        versions.next_file_num = versions.next_file_num.max(file_num + 1);
+        versions.next_file_num = versions.next_file_num.max(file_num.saturating_add(1));
+    }
+    // Pebble lets the counter wrap to zero. Refused here instead, and not
+    // passed over as a name that does not parse is: were it a log's, the next
+    // log would take a lower number, and no edit would ever retire this one.
+    // A reader numbers no file.
+    if !read_only && versions.next_file_num > MAX_NEXT_FILE_NUM {
+        return Err(Error::Corrupt(format!(
+            "{} leaves no numbers for new files: its MANIFEST, or the name of a file in it, \
+             puts the next one at {}",
+            dir.display(),
+            versions.next_file_num
+        )));
     }
 
     // Every table the version names has to be in the directory. A checkpoint
