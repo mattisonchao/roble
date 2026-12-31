@@ -36,6 +36,12 @@ const FROM: usize = 512;
 /// The bits of a cache line, which holds all of a key's.
 const LINE_BITS: usize = 512;
 
+/// One cache line of the filter. Aligned to one, or a key's bits could be in
+/// two.
+#[derive(Clone)]
+#[repr(align(64))]
+struct Line([u64; LINE_BITS / 64]);
+
 /// The fewest bits there are for an entry. A filter that would have fewer is
 /// made again, larger.
 const BITS_PER_ENTRY: usize = 8;
@@ -48,7 +54,7 @@ const PROBES: u32 = 5;
 #[derive(Default)]
 pub(crate) struct MemFilter {
     /// None until there are [`FROM`] entries, and a power of two after.
-    lines: Vec<[u64; LINE_BITS / 64]>,
+    lines: Vec<Line>,
 }
 
 impl MemFilter {
@@ -63,7 +69,7 @@ impl MemFilter {
     pub(crate) fn for_entries(entries: usize) -> Self {
         let lines = (entries * BITS_PER_ENTRY).div_ceil(LINE_BITS);
         MemFilter {
-            lines: vec![[0; LINE_BITS / 64]; lines.next_power_of_two()],
+            lines: vec![Line([0; LINE_BITS / 64]); lines.next_power_of_two()],
         }
     }
 
@@ -79,7 +85,7 @@ impl MemFilter {
         }
         let (line, bits) = self.place(user_key);
         for bit in bits {
-            self.lines[line][bit / 64] |= 1 << (bit % 64);
+            self.lines[line].0[bit / 64] |= 1 << (bit % 64);
         }
     }
 
@@ -89,7 +95,7 @@ impl MemFilter {
             return true;
         }
         let (line, mut bits) = self.place(user_key);
-        let line = &self.lines[line];
+        let line = &self.lines[line].0;
         bits.all(|bit| line[bit / 64] & (1 << (bit % 64)) != 0)
     }
 
@@ -126,6 +132,21 @@ mod tests {
                 .count();
             // Three in a hundred at the fewest bits an entry has
             assert!(wrong < 500, "{wrong} of 10000 with {entries} entries");
+        }
+    }
+
+    #[test]
+    fn a_keys_bits_are_in_one_cache_line() {
+        for entries in [FROM, 3000, 40_000] {
+            let filter = MemFilter::for_entries(entries);
+            for line in &filter.lines {
+                assert_eq!(size_of_val(line) * 8, LINE_BITS);
+                assert!(
+                    std::ptr::from_ref(line)
+                        .addr()
+                        .is_multiple_of(LINE_BITS / 8)
+                );
+            }
         }
     }
 
