@@ -60,6 +60,7 @@ use roble_format::key::{self, Kind, TRAILER_LEN};
 use roble_format::rangedel::Tombstone;
 
 use crate::error::{Error, Result};
+use crate::memfilter::MemFilter;
 
 /// The tallest a node can be. Four to the twelfth is sixteen million entries,
 /// far past what fits in an arena of a few megabytes.
@@ -151,8 +152,9 @@ pub struct Memtable {
     rng: u64,
     /// What the store will let this memtable hold before it is written out,
     /// in keys and values, or zero for one that has no budget — a batch's
-    /// index. The arena grows to what that takes in one step rather than by
-    /// doubling ([`Memtable::make_room`]).
+    /// index, or a store's whose budget is more than an arena holds
+    /// ([`Memtable::with_budget`]). The arena grows to what that takes in one
+    /// step rather than by doubling ([`Memtable::make_room`]).
     budget: usize,
     /// The most what it has been given can take of the arena: the
     /// [`arena_bound`]s of the batches applied, summed. Pebble's
@@ -167,6 +169,12 @@ pub struct Memtable {
     /// kept so that a write does not allocate one: the key is copied into the
     /// arena at once and the buffer is free again for the next.
     key: Vec<u8>,
+    /// The user keys of its entries, for the lookups of keys it does not hold.
+    /// Not in [`Memtable::bytes`], which leaves out the records' headers and
+    /// links too: it is one to two bytes an entry, and they are some twenty.
+    filter: MemFilter,
+    /// Whether it keeps one ([`Memtable::filtered`]).
+    filtered: bool,
 }
 
 /// How large an arena grows the ordinary way before it goes straight to its
@@ -231,6 +239,8 @@ impl Memtable {
             budget: 0,
             reserved: 0,
             key: Vec::new(),
+            filter: MemFilter::default(),
+            filtered: false,
             // A zero seed would leave the generator stuck, so it is nudged.
             rng: if seed == 0 {
                 0x9e37_79b9_7f4a_7c15
@@ -252,11 +262,29 @@ impl Memtable {
     /// line, took an 86 MiB allocation, and held 129 MiB for the copy — the
     /// largest single thing a store held at its peak in YCSB A, and a 64 MiB
     /// memtable kept in an 86 MiB one afterwards (`bench/`).
+    ///
+    /// A budget of [`ARENA_LIMIT`] or more counts as none. No memtable reaches
+    /// it, because its arena is full first, so it does not say how large the
+    /// arena will get. `u64::MAX`, which turns a store's budget off
+    /// ([`crate::Options::memtable_size`]), is one of them.
     pub fn with_budget(seed: u64, budget: usize) -> Self {
         Memtable {
-            budget,
+            budget: if budget < ARENA_LIMIT { budget } else { 0 },
             ..Self::new(seed)
         }
+    }
+
+    /// Whether to keep a filter of its user keys, before anything is in it
+    /// ([`crate::Options::memtable_filter`]).
+    ///
+    /// A memtable with no budget has none either way. It is a batch's index,
+    /// whose lookups do not ask a filter, or that of a store whose budget is
+    /// more than an arena holds ([`Memtable::with_budget`]), which says nothing
+    /// of how large to make it.
+    pub fn filtered(mut self, on: bool) -> Self {
+        debug_assert_eq!(self.count, 0, "entries the filter would not know");
+        self.filtered = on && self.budget != 0;
+        self
     }
 
     /// Room in the arena for `more` bytes, before they are appended.
@@ -268,6 +296,10 @@ impl Memtable {
     /// allowance, or records that change shape partway — the ordinary growth
     /// resumes: growing by exactly what each write needs would move it on
     /// every write.
+    ///
+    /// The ordinary growth carries on too if the allocator refuses that much,
+    /// as it may when the budget is more than the machine has. The memtable
+    /// may never hold that much, so a refusal is no reason to end the process.
     fn make_room(&mut self, more: usize) {
         let needed = self.arena.len() + more;
         if needed <= self.arena.capacity() || needed <= GROW_TO_BUDGET_PAST {
@@ -275,7 +307,7 @@ impl Memtable {
         }
         let whole = self.whole();
         if needed <= whole {
-            self.arena.reserve_exact(whole - self.arena.len());
+            let _ = self.arena.try_reserve_exact(whole - self.arena.len());
         }
     }
 
@@ -296,10 +328,14 @@ impl Memtable {
     /// the time it holds its budget, and the batch that crosses that line
     /// goes in whole (§5). Pages are resident only once written, so the part
     /// of this a memtable never reaches costs address space and nothing else.
+    ///
+    /// Never more than [`ARENA_LIMIT`], which is all an arena holds: a budget
+    /// of a few gigabytes comes to more once the bookkeeping is counted.
     fn whole(&self) -> usize {
-        let allowed = (self.budget + self.budget / FLUSH_RESERVE as usize) as u128;
+        let budget = self.budget as u128;
+        let allowed = budget + budget / FLUSH_RESERVE as u128;
         let whole = allowed * self.arena.len() as u128 / self.given.max(1) as u128;
-        whole.try_into().unwrap_or(usize::MAX)
+        whole.min(ARENA_LIMIT as u128) as usize
     }
 
     /// How many entries it holds.
@@ -526,7 +562,57 @@ impl Memtable {
         if height > self.height {
             self.height = height;
         }
+        self.remember(me);
         Ok(())
+    }
+
+    /// Adds the entry of the record at `me` to the filter, which is made again
+    /// from every entry when it has no room for one more.
+    ///
+    /// Making it again visits every record while a write waits, some 30 ms at
+    /// the 260,000 entries of a 64 MiB memtable. So it doubles only while the
+    /// memtable is small, and past [`GROW_TO_BUDGET_PAST`] it goes at once to
+    /// what the arena will hold ([`Memtable::whole`]), as the arena does.
+    fn remember(&mut self, me: u32) {
+        if !self.filtered {
+            return;
+        }
+        let mut filter = std::mem::take(&mut self.filter);
+        if filter.fits(self.count) {
+            filter.add(self.user_key(me));
+        } else {
+            // One more than there are, so that a full one doubles
+            let mut entries = self.count + 1;
+            if self.arena.len() > GROW_TO_BUDGET_PAST {
+                let whole = self.whole() as u128;
+                let projected = self.count as u128 * whole / self.arena.len() as u128;
+                entries = entries.max(projected as usize);
+            }
+            filter = MemFilter::for_entries(entries);
+            let mut at = self.link(NIL, 0);
+            while at != NIL {
+                filter.add(self.user_key(at));
+                at = self.link(at, 0);
+            }
+        }
+        self.filter = filter;
+    }
+
+    fn user_key(&self, node: u32) -> &[u8] {
+        let key = self.key(node);
+        &key[..key.len() - TRAILER_LEN]
+    }
+
+    /// Whether it may hold an entry of `user_key`, a deletion included. False is
+    /// definitive; true may be wrong. It says nothing of the range deletions.
+    pub(crate) fn may_contain(&self, user_key: &[u8]) -> bool {
+        self.filter.may_contain(user_key)
+    }
+
+    /// Whether it has a filter by now.
+    #[cfg(test)]
+    pub(crate) fn has_filter(&self) -> bool {
+        self.filter.lines() > 0
     }
 
     /// Its range deletions, sorted by start key.
@@ -534,29 +620,18 @@ impl Memtable {
         &self.ranges
     }
 
-    /// Adds a range deletion, checking that it is one.
+    /// Adds a range deletion, unless it covers nothing.
     ///
-    /// An **empty** range is not an error. Pebble's `DeleteRange(a, a)` is
-    /// legal and covers nothing, and roble applies batches that came out of
-    /// Pebble's own WAL — so refusing one would mean refusing a database
-    /// Pebble wrote. It is dropped rather than stored, since a tombstone
-    /// covering nothing has nothing to say. A **reversed** range is
-    /// malformed, and that is refused.
-    pub(crate) fn add_range(&mut self, start: &[u8], end: &[u8], seq_num: u64) -> Result<()> {
-        match end.cmp(start) {
-            std::cmp::Ordering::Less => Err(Error::Corrupt(format!(
-                "a range deletion from {start:02x?} to {end:02x?}, which ends before it starts"
-            ))),
-            std::cmp::Ordering::Equal => Ok(()),
-            std::cmp::Ordering::Greater => {
-                self.insert_range(start, end, seq_num);
-                Ok(())
-            }
+    /// A range that ends where it starts, or before, is not an error.
+    /// Pebble's `DeleteRange` takes one, and roble applies batches that came
+    /// out of Pebble's own WAL — so refusing one would mean refusing a
+    /// database Pebble wrote. It is dropped rather than stored, as Pebble
+    /// drops it on reading (`keyspan.Fragmenter.Add`), since a tombstone
+    /// covering nothing has nothing to say.
+    pub(crate) fn add_range(&mut self, start: &[u8], end: &[u8], seq_num: u64) {
+        if start >= end {
+            return;
         }
-    }
-
-    /// Adds a range deletion.
-    fn insert_range(&mut self, start: &[u8], end: &[u8], seq_num: u64) {
         // The bounds are not copied into the arena: the tombstone owns them,
         // and appending them as well would store every tombstone twice for
         // the sake of a counter. `bytes` adds them up instead.
@@ -602,7 +677,7 @@ impl Memtable {
                     let end = entry.value.ok_or_else(|| {
                         Error::Corrupt("a range deletion with no end key".to_string())
                     })?;
-                    self.add_range(entry.key, end, seq)?;
+                    self.add_range(entry.key, end, seq);
                 }
                 kind => {
                     if !kind.is_accepted() || kind == Kind::Merge {
@@ -898,6 +973,55 @@ mod tests {
     }
 
     #[test]
+    fn a_budget_no_memtable_reaches_is_none() {
+        // An arena is full before any of these is reached, so none of them
+        // says how large it will get. Grown to what they come to, it asked
+        // the allocator for more than an arena holds, or for a size that had
+        // overflowed.
+        for budget in [
+            ARENA_LIMIT,
+            8 << 30,
+            1 << 40,
+            usize::MAX / 2,
+            usize::MAX - 1,
+            usize::MAX,
+        ] {
+            let mut t = Memtable::with_budget(1, budget);
+            let mut none = Memtable::new(1);
+            for i in 0..3000u64 {
+                let k = key::encode(&i.to_be_bytes(), i, Kind::Set);
+                t.insert(&k, &[7; 1000]).expect("insert");
+                none.insert(&k, &[7; 1000]).expect("insert");
+                assert_eq!(
+                    t.arena.capacity(),
+                    none.arena.capacity(),
+                    "a budget of {budget}, {} records in",
+                    i + 1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_budget_of_gigabytes_reserves_no_more_than_an_arena_holds() {
+        // Small records, whose bookkeeping takes 3 GiB of keys and values
+        // past 4 GiB of arena, and the largest budget that counts as one. Both
+        // reserve all an arena holds, in pages nothing has written, and have
+        // done it by two megabytes: up to one the arena grows by doubling.
+        for (budget, value_len) in [(3 << 30, 8), (ARENA_LIMIT - 1, 1000)] {
+            let mut t = Memtable::with_budget(1, budget);
+            let value = vec![7u8; value_len];
+            let mut i = 0u64;
+            while t.arena.len() < 2 * GROW_TO_BUDGET_PAST {
+                let k = key::encode(format!("{i:016}").as_bytes(), i, Kind::Set);
+                t.insert(&k, &value).expect("insert");
+                i += 1;
+            }
+            assert_eq!(t.arena.capacity(), ARENA_LIMIT, "a budget of {budget}");
+        }
+    }
+
+    #[test]
     fn the_arena_counts_what_it_was_given() {
         let mut t = Memtable::new(1);
         let k = key::encode(b"key", 1, Kind::Set);
@@ -1008,6 +1132,60 @@ mod tests {
                 t.arena.len(),
                 t.reserved
             );
+        }
+    }
+
+    #[test]
+    fn the_filter_knows_every_entry_as_the_memtable_grows() {
+        let mut t = Memtable::with_budget(1, MEMTABLE_SIZE as usize).filtered(true);
+        let user = |i: u64| format!("key-{:06}", i * 7919 % 100_003).into_bytes();
+        for i in 0..5000 {
+            let kind = if i % 3 == 0 { Kind::Delete } else { Kind::Set };
+            let mut k = Vec::new();
+            key::encode_into(&user(i), i + 1, kind, &mut k);
+            t.insert(&k, b"value").expect("insert");
+            if i % 97 == 0 || i > 4990 {
+                assert!((0..=i).all(|j| t.may_contain(&user(j))), "after {i}");
+            }
+        }
+        let wrong = (0..5000)
+            .filter(|i| t.may_contain(format!("other-{i}").as_bytes()))
+            .count();
+        assert!(wrong < 250, "{wrong} of 5000");
+    }
+
+    /// Making the filter again visits every record, and a write waits for it.
+    /// Past the arena's first megabyte that happens once, however large the
+    /// budget, and never for a batch's index.
+    #[test]
+    fn a_large_memtable_makes_its_filter_again_only_once() {
+        for budget in [4 << 20, 32 << 20] {
+            let mut t = Memtable::with_budget(1, budget).filtered(true);
+            let mut index = Memtable::new(1).filtered(true);
+            let mut made = Vec::new();
+            let mut i = 0;
+            while t.bytes() < budget {
+                let user = format!("key-{:08}", i * 7919 % 100_000_007);
+                let k = key::encode(user.as_bytes(), i + 1, Kind::Set);
+                let before = t.filter.lines();
+                t.insert(&k, &[b'v'; 100]).expect("insert");
+                if t.filter.lines() != before && t.arena.len() > GROW_TO_BUDGET_PAST {
+                    made.push(t.len());
+                }
+                if i < 5000 {
+                    index.insert(&k, b"value").expect("insert");
+                }
+                i += 1;
+            }
+            assert_eq!(
+                made.len(),
+                1,
+                "made again at {made:?} of {} entries",
+                t.len()
+            );
+            // Two bytes an entry, and an eighth for the arena past the budget
+            assert!(t.filter.lines() * 64 <= 3 * t.len(), "{}", t.filter.lines());
+            assert_eq!(index.filter.lines(), 0, "a batch's index has a filter");
         }
     }
 }

@@ -72,6 +72,8 @@ pub struct Options<F: Fs = crate::FileFs> {
     pub(crate) background_tasks: bool,
     /// How many bytes a memtable holds before a write writes it out.
     pub(crate) memtable_size: u64,
+    /// Whether a memtable keeps a filter of its user keys.
+    pub(crate) memtable_filter: bool,
     /// How large the MANIFEST may grow before a flush replaces it.
     pub(crate) max_manifest_bytes: u64,
     /// How many tables L0 may hold before the picker wants it compacted.
@@ -104,6 +106,7 @@ impl<F: Fs> Default for Options<F> {
             disable_automatic_compactions: false,
             background_tasks: true,
             memtable_size: crate::memtable::MEMTABLE_SIZE,
+            memtable_filter: false,
             max_manifest_bytes: crate::rotate::MAX_MANIFEST_BYTES,
             l0_compaction_threshold: crate::pick::L0_COMPACTION_THRESHOLD,
             l0_stop_writes_threshold: crate::pick::L0_STOP_WRITES_THRESHOLD,
@@ -241,6 +244,25 @@ impl<F: Fs> Options<F> {
         self
     }
 
+    /// Whether a memtable keeps a Bloom filter of its user keys, so that
+    /// [`crate::Db::get`] seldom searches it for a key it does not hold.
+    /// RocksDB's `memtable_whole_key_filtering`, and off by default as there.
+    ///
+    /// It pays when entries are many and small, and lookups ask for keys the
+    /// memtable does not hold: new keys, or keys that have gone to the tables.
+    /// Such a lookup costs one cache line in place of a search, whose cost
+    /// grows with the entries. A lookup that finds its key there asks it in
+    /// vain, every write adds its keys to it, and the four ordered comparisons
+    /// do not use it.
+    ///
+    /// It takes one to two bytes an entry, which [`Options::memtable_size`]
+    /// does not count. A memtable of fewer than 512 entries has none, nor has
+    /// one with a budget of 4 GiB or more.
+    pub fn memtable_filter(mut self, on: bool) -> Self {
+        self.memtable_filter = on;
+        self
+    }
+
     /// How large the MANIFEST may grow before a flush or a compaction replaces
     /// it (`crate::rotate`).
     pub fn max_manifest_bytes(mut self, bytes: u64) -> Self {
@@ -367,6 +389,7 @@ impl<F: Fs> std::fmt::Debug for Options<F> {
             )
             .field("background_tasks", &self.background_tasks)
             .field("memtable_size", &self.memtable_size)
+            .field("memtable_filter", &self.memtable_filter)
             .field("max_manifest_bytes", &self.max_manifest_bytes)
             .field("l0_compaction_threshold", &self.l0_compaction_threshold)
             .field("l0_stop_writes_threshold", &self.l0_stop_writes_threshold)

@@ -217,6 +217,8 @@ pub(crate) struct Store<F: Fs> {
     markers: std::cell::RefCell<Vec<String>>,
     /// How many bytes a memtable holds before a write writes it out (§4).
     memtable_size: u64,
+    /// Whether a memtable keeps a filter of its user keys.
+    memtable_filter: bool,
     /// How large the MANIFEST may grow before a flush replaces it.
     max_manifest_bytes: u64,
     /// How many readers are open for each of this store's tables, which is
@@ -263,6 +265,9 @@ pub(crate) struct Store<F: Fs> {
     /// Whether the last compaction failed, in which case the picker's answer
     /// is not worth asking for again until the version changes (§9).
     compaction_failed: std::cell::Cell<bool>,
+    /// What the last compaction out of L0 read, for the picker to tell what
+    /// keeping a table in L1 costs (§9, `crate::pick`).
+    pub(crate) out_of_l0: std::cell::Cell<crate::pick::OutOfL0>,
     /// What this store records, if anything (`crate::metrics`).
     ///
     /// Shared rather than owned outright because a scan outlives the call
@@ -474,7 +479,8 @@ async fn open_dir<E: Env>(
     let mut memtable = crate::memtable::Memtable::with_budget(
         versions.last_seq_num.wrapping_add(1),
         options.memtable_size as usize,
-    );
+    )
+    .filtered(options.memtable_filter);
     let replayed = replay_logs(
         &fs,
         dir,
@@ -642,6 +648,7 @@ async fn open_dir<E: Env>(
             compacting: Default::default(),
             compaction_waiters: Default::default(),
             compaction_failed: std::cell::Cell::new(false),
+            out_of_l0: Default::default(),
             flush_waiters: Default::default(),
             flush_failed: std::cell::Cell::new(false),
             stopped: std::cell::Cell::new(false),
@@ -657,6 +664,7 @@ async fn open_dir<E: Env>(
             records_in_tables: std::cell::Cell::new(0),
             markers: std::cell::RefCell::new(markers),
             memtable_size: options.memtable_size,
+            memtable_filter: options.memtable_filter,
             max_manifest_bytes: options.max_manifest_bytes,
             readers,
             pending: Default::default(),
@@ -1119,7 +1127,8 @@ impl<F: Fs> Db<F> {
         self.write(&mut batch).await
     }
 
-    /// Deletes every key in `start..end`, as [`Db::put`] writes.
+    /// Deletes every key in `start..end`, as [`Db::put`] writes. A range that
+    /// ends where it starts, or before, holds no key, and deletes nothing.
     pub async fn delete_range(&self, start: &[u8], end: &[u8]) -> Result<()> {
         let mut batch = roble_format::batch::Batch::new();
         batch.delete_range(start, end)?;
@@ -2252,7 +2261,8 @@ impl<F: Fs> Db<F> {
             crate::memtable::Memtable::with_budget(
                 self.last_seq_num().wrapping_add(1),
                 self.store.memtable_size as usize,
-            ),
+            )
+            .filtered(self.store.memtable_filter),
         ));
         let old = std::mem::replace(&mut *self.store.memtable.borrow_mut(), fresh);
         *self.store.frozen.borrow_mut() = Some(old);
@@ -2683,6 +2693,49 @@ mod tests {
         let mut b = Batch::new();
         b.put(key, b"v").expect("put");
         b
+    }
+
+    /// Both memtables a store has over its life: the one an open replays the
+    /// log into, and the one a flush puts in front.
+    #[compio::test]
+    async fn a_memtable_has_a_filter_only_when_asked_for() {
+        for asked in [None, Some(false), Some(true)] {
+            let env = SimEnv::new();
+            let options = || {
+                let options = Options::new()
+                    .create_if_missing(true)
+                    .disable_automatic_compactions(true);
+                match asked {
+                    Some(on) => options.memtable_filter(on),
+                    None => options,
+                }
+            };
+            let has = |db: &Db<SimFs>| db.memtable().borrow().has_filter();
+            let expected = asked == Some(true);
+            let fill = async |db: &Db<SimFs>| {
+                let mut batch = Batch::new();
+                for i in 0..1000u32 {
+                    batch.put(&i.to_be_bytes(), b"v").expect("put");
+                }
+                db.write_raw(&mut batch, true).await.expect("write");
+            };
+
+            let db = crate::open_with(&env, "/db", options())
+                .await
+                .expect("create");
+            fill(&db).await;
+            assert_eq!(has(&db), expected, "created with {asked:?}");
+            db.flush().await.expect("flush");
+            fill(&db).await;
+            assert_eq!(has(&db), expected, "flushed with {asked:?}");
+            db.close().await.expect("close");
+
+            let db = crate::open_with(&env, "/db", options())
+                .await
+                .expect("open");
+            assert_eq!(db.memtable().borrow().len(), 1000, "replayed");
+            assert_eq!(has(&db), expected, "replayed with {asked:?}");
+        }
     }
 
     #[compio::test]
