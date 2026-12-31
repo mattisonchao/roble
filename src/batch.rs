@@ -54,7 +54,7 @@ use crate::env::Fs;
 use crate::error::{Error, Result};
 use crate::memtable::Memtable;
 use crate::open::Db;
-use crate::read::{Comparison, Found, successor};
+use crate::read::{Comparison, Found, GetBuf, View};
 use crate::scan::Scan;
 
 /// A batch of writes, readable through itself.
@@ -165,11 +165,15 @@ impl<'a, F: Fs> IndexedBatch<'a, F> {
     }
 
     /// Deletes every key in `start..end`.
+    ///
+    /// A range that ends where it starts, or before, holds no key. The batch
+    /// takes it all the same, as Pebble's does, and it deletes nothing.
     pub fn delete_range(&mut self, start: &[u8], end: &[u8]) -> Result<()> {
         self.reserve(start, Some(end.len()))?;
         let seq = self.next_seq();
         self.repr.delete_range(start, end)?;
-        self.index.borrow_mut().add_range(start, end, seq)
+        self.index.borrow_mut().add_range(start, end, seq);
+        Ok(())
     }
 
     /// How many entries it holds.
@@ -222,52 +226,63 @@ impl<'a, F: Fs> IndexedBatch<'a, F> {
     /// path against 4,192 ns through the merge — which is the case that
     /// matters to a caller that reads a key before writing it, since an
     /// insert is a key that is not there yet.
-    pub async fn get(&self, key: &[u8], how: Comparison) -> Result<Option<Found>> {
-        if how == Comparison::Equal {
-            return self.equal(key).await;
-        }
-        let mut scan = self.range(..)?;
-        match how {
-            Comparison::Ceiling => scan.seek_ge(key).await?,
-            Comparison::Higher => scan.seek_ge(&successor(key)).await?,
-            // The greatest key at or below `key` is the greatest key strictly
-            // below the one after it.
-            Comparison::Floor => scan.seek_lt(&successor(key)).await?,
-            Comparison::Lower => scan.seek_lt(key).await?,
-            Comparison::Equal => unreachable!("Equal has its own path above"),
-        }
-        if !scan.is_valid() {
-            return Ok(None);
-        }
-        Ok(Some(Found {
-            key: scan.key().to_vec(),
-            value: scan.value().to_vec(),
-        }))
-    }
-
-    /// A point lookup: the batch, and the store only if the batch is silent.
-    async fn equal(&self, key: &[u8]) -> Result<Option<Found>> {
-        match self.says(key)? {
-            Some(answer) => Ok(answer),
-            None => self.db.get(key, Comparison::Equal).await,
-        }
-    }
-
-    /// What this batch says about `key`, or `None` if it says nothing.
     ///
-    /// `Some(None)` is a batch that **deletes** it, which is an answer and
-    /// not a silence: a deletion here shadows whatever the store holds,
-    /// because every stand-in number is above every committed one.
-    fn says(&self, key: &[u8]) -> Result<Option<Option<Found>>> {
+    /// Allocates the answer and the scratch the read needed to find it.
+    /// [`Self::get_into`] is the same read into a [`GetBuf`] the caller
+    /// keeps, which allocates neither once it is warm.
+    pub async fn get(&self, key: &[u8], how: Comparison) -> Result<Option<Found>> {
+        let mut buf = GetBuf::new();
+        Ok(self.get_into(key, how, &mut buf).await?.then(|| buf.take()))
+    }
+
+    /// Reads the key `how` says into `buf`, through the batch and the store
+    /// together, answering whether there was one.
+    ///
+    /// On `true`, [`GetBuf::key`] and [`GetBuf::value`] hold the answer. On
+    /// `false` both are empty, so the same buffer can be handed back call
+    /// after call without a miss reading as the previous hit, whether the
+    /// batch or the store answered either. What it holds after an `Err` is
+    /// not defined.
+    ///
+    /// This is the allocation-free read, as [`Db::get_into`] is the store's:
+    /// hand back the same `buf` and, once its buffers have reached the sizes
+    /// the data needs, a lookup in a steady state allocates nothing at all.
+    /// The buffer holds nothing of the batch between calls, so one buffer
+    /// serves a batch after another, and the store and its snapshots too.
+    pub async fn get_into(&self, key: &[u8], how: Comparison, buf: &mut GetBuf) -> Result<bool> {
+        if how == Comparison::Equal {
+            // The batch, and the store only if the batch is silent.
+            return match self.says(key, buf)? {
+                Some(held) => Ok(held),
+                None => self.db.get_into(key, how, buf).await,
+            };
+        }
+        buf.clear();
+        self.db
+            .positioned(key, how, buf, |scan, lower, upper| {
+                let batch = (Rc::clone(&self.index), self.next_seq());
+                self.db.rebuild_scan(scan, Some(batch), lower, upper)
+            })
+            .await
+    }
+
+    /// What this batch says about `key`, or `None` if it says nothing:
+    /// `true`, with its value in `buf`, or `false`, with `buf` emptied, if it
+    /// **deletes** it.
+    ///
+    /// A deletion is an answer and not a silence: it shadows whatever the
+    /// store holds, because every stand-in number is above every committed
+    /// one.
+    fn says(&self, key: &[u8], buf: &mut GetBuf) -> Result<Option<bool>> {
         let index = self.index.borrow();
-        let target = key::search_key(key);
+        let target = buf.target(key);
 
         // The newest entry the batch holds for this key. Trailers sort
         // descending, so the search key lands on the highest stand-in
         // number — the last `put` or `delete` of it.
         let mut newest = None;
         let mut cursor = index.cursor();
-        cursor.seek_ge(&index, &target)?;
+        cursor.seek_ge(&index, target)?;
         if cursor.is_valid() {
             let k = InternalKey::decode(cursor.key(&index))?;
             if k.user_key == key {
@@ -285,16 +300,18 @@ impl<'a, F: Fs> IndexedBatch<'a, F> {
             .map(|t| t.seq_num)
             .max();
 
-        Ok(match (newest, covering) {
-            (None, None) => None,
-            (Some((seq, _)), Some(range)) if range > seq => Some(None),
-            (None, Some(_)) => Some(None),
-            (Some((_, kind)), _) if crate::table::is_deletion(kind) => Some(None),
-            (Some(_), _) => Some(Some(Found {
-                key: key.to_vec(),
-                value: cursor.value(&index).to_vec(),
-            })),
-        })
+        let held = match (newest, covering) {
+            (None, None) => return Ok(None),
+            (Some((seq, _)), Some(range)) if range > seq => None,
+            (None, Some(_)) => None,
+            (Some((_, kind)), _) if crate::table::is_deletion(kind) => None,
+            (Some(_), _) => Some(cursor.value(&index)),
+        };
+        match held {
+            Some(value) => buf.answer(key, value),
+            None => buf.clear(),
+        }
+        Ok(Some(held.is_some()))
     }
 
     /// A scan over the keys in `range`, reading the batch and the store

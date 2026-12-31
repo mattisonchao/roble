@@ -189,6 +189,25 @@ impl GetBuf {
         &self.value
     }
 
+    /// The search key of `user_key`, built in the buffer's own space.
+    pub(crate) fn target(&mut self, user_key: &[u8]) -> &[u8] {
+        roble_format::key::search_key_into(user_key, &mut self.target);
+        &self.target
+    }
+
+    /// Holds no answer, keeping the space the last one took.
+    pub(crate) fn clear(&mut self) {
+        self.key.clear();
+        self.value.clear();
+    }
+
+    /// Holds `key` and `value` as the answer.
+    pub(crate) fn answer(&mut self, key: &[u8], value: &[u8]) {
+        self.clear();
+        self.key.extend_from_slice(key);
+        self.value.extend_from_slice(value);
+    }
+
     /// Takes the answer out as a [`Found`], leaving the buffer empty.
     ///
     /// This moves the two buffers rather than copying them, so it gives up
@@ -309,7 +328,7 @@ impl<F: Fs> View<F> for Db<F> {
         lower: Option<&[u8]>,
         upper: Option<&[u8]>,
     ) -> Result<()> {
-        self.rebuild_scan(scan, std::iter::empty(), lower, upper)
+        self.rebuild_scan(scan, None, lower, upper)
     }
 }
 
@@ -350,14 +369,18 @@ pub(crate) trait View<F: Fs> {
     /// this keeps.
     async fn read_into(&self, key: &[u8], how: Comparison, buf: &mut GetBuf) -> Result<bool> {
         let _timer = self.metrics().get.start();
-        buf.key.clear();
-        buf.value.clear();
+        buf.clear();
         let result = match how {
             // Equal keeps its own path: it is the one comparison a bloom
             // filter can answer, and a scan does not consult filters because
             // it is asking about a range (§6).
             Comparison::Equal => self.equal(key, buf).await,
-            _ => self.positioned(key, how, buf).await,
+            _ => {
+                self.positioned(key, how, buf, |scan, lower, upper| {
+                    self.rebuild(scan, lower, upper)
+                })
+                .await
+            }
         };
         let found = self.metrics().read_errors.saw(result)?;
         if found {
@@ -367,8 +390,7 @@ pub(crate) trait View<F: Fs> {
         } else {
             // One place for the "empty on false" half of the contract,
             // rather than every path that can decide there is no answer.
-            buf.key.clear();
-            buf.value.clear();
+            buf.clear();
         }
         Ok(found)
     }
@@ -410,7 +432,12 @@ pub(crate) trait View<F: Fs> {
         Ok(true)
     }
 
-    /// The first visible key a scan positioned `how` lands on.
+    /// The first visible key a scan positioned `how` lands on, put in `buf`,
+    /// which holds no answer yet.
+    ///
+    /// `rebuild` makes the scan, given its bounds: [`Self::rebuild`], or the
+    /// same with an uncommitted batch merged in
+    /// ([`crate::IndexedBatch::get_into`]).
     ///
     /// The four ordered comparisons are a scan that is positioned once and
     /// read, which is what they always were in §6's description: "the other
@@ -418,7 +445,13 @@ pub(crate) trait View<F: Fs> {
     /// merge of their own, re-seeking every candidate table once per key they
     /// rejected; a scan steps instead, and skipping deleted keys is its job
     /// rather than this one's.
-    async fn positioned(&self, key: &[u8], how: Comparison, buf: &mut GetBuf) -> Result<bool> {
+    async fn positioned(
+        &self,
+        key: &[u8],
+        how: Comparison,
+        buf: &mut GetBuf,
+        rebuild: impl FnOnce(&mut Scan<F>, Option<&[u8]>, Option<&[u8]>) -> Result<()>,
+    ) -> Result<bool> {
         // Split so the answer, the probe and the scan can be held at once;
         // they are disjoint parts of the caller's one buffer.
         let GetBuf {
@@ -462,7 +495,7 @@ pub(crate) trait View<F: Fs> {
         // store, or a snapshot of it, between two lookups.
         let scan = scan.get::<F>(self.metrics());
         let found = async {
-            self.rebuild(scan, lower, upper)?;
+            rebuild(scan, lower, upper)?;
             match (lower, upper) {
                 (Some(lower), None) => scan.seek_ge(lower).await?,
                 (None, Some(upper)) => scan.seek_lt(upper).await?,

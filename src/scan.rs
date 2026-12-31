@@ -2069,7 +2069,21 @@ impl<F: crate::env::Fs> crate::Db<F> {
     }
 
     /// The same, reading through an uncommitted batch as well when there is
-    /// one: the batch's index, and the stand-in number its next entry will
+    /// one, as [`Self::rebuild_scan`] takes it.
+    pub(crate) fn scan_with(
+        &self,
+        batch: Option<(Rc<RefCell<Memtable>>, u64)>,
+        lower: Option<&[u8]>,
+        upper: Option<&[u8]>,
+    ) -> Result<Scan<F>> {
+        let mut scan = Scan::empty(Some(Rc::clone(&self.store.metrics)));
+        self.rebuild_scan(&mut scan, batch, lower, upper)?;
+        Ok(scan)
+    }
+
+    /// Makes `scan` a scan of the store as it stands, in the allocations it
+    /// already has, reading through an uncommitted batch as well when there
+    /// is one: the batch's index, and the stand-in number its next entry will
     /// take (`crate::batch`).
     ///
     /// The index is a memtable like any other, merged in ahead of the
@@ -2079,23 +2093,6 @@ impl<F: crate::env::Fs> crate::Db<F> {
     /// written out as well as the one in front. The number is where the
     /// scan's view of the batch ends (`visible_at`), which is why the two
     /// come together: there is no reading an index without one.
-    pub(crate) fn scan_with(
-        &self,
-        batch: Option<(Rc<RefCell<Memtable>>, u64)>,
-        lower: Option<&[u8]>,
-        upper: Option<&[u8]>,
-    ) -> Result<Scan<F>> {
-        let mut scan = Scan::empty(Some(Rc::clone(&self.store.metrics)));
-        let (index, batch_snapshot) = batch.unzip();
-        self.rebuild_scan(&mut scan, index.into_iter(), lower, upper)?;
-        if let Some(batch_snapshot) = batch_snapshot {
-            scan.batch_snapshot = batch_snapshot;
-        }
-        Ok(scan)
-    }
-
-    /// Makes `scan` a scan of the store as it stands, with `extra` memtables
-    /// merged in ahead of the store's, in the allocations it already has.
     ///
     /// The version as it stands is held for as long as the scan is: the
     /// tables it names are the ones the scan will open as it reaches them,
@@ -2104,16 +2101,19 @@ impl<F: crate::env::Fs> crate::Db<F> {
     pub(crate) fn rebuild_scan(
         &self,
         scan: &mut Scan<F>,
-        extra: impl Iterator<Item = Rc<RefCell<Memtable>>>,
+        batch: Option<(Rc<RefCell<Memtable>>, u64)>,
         lower: Option<&[u8]>,
         upper: Option<&[u8]>,
     ) -> Result<()> {
         let version = Rc::clone(&self.version_set().version);
         let tables: Rc<dyn Opener<F::Disk>> = self.tables();
+        let (index, batch_snapshot) = batch.unzip();
+        // Set with no batch too: the scan may have read one before this.
+        scan.batch_snapshot = batch_snapshot.unwrap_or(key::SEQ_NUM_BATCH);
         scan.rebuild(
             &version,
             &tables,
-            extra.chain(self.memtables_each()),
+            index.into_iter().chain(self.memtables_each()),
             self.last_seq_num(),
             lower,
             upper,

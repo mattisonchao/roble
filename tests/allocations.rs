@@ -755,3 +755,71 @@ async fn a_warm_write_allocates_nothing() {
         made as f64 / RUNS as f64
     );
 }
+
+/// A warm `get_into` through an indexed batch allocates nothing either, under
+/// every comparison, whether the batch, the store or neither has the key.
+///
+/// Oxia reads each key through its batch before writing it, so this is a
+/// lookup a write. `IndexedBatch::get` was the only one there was: a search
+/// key for the batch's index, the store's scratch, an owned answer, and a
+/// scan for each ordered comparison.
+#[compio::test]
+async fn a_warm_lookup_through_a_batch_allocates_nothing() {
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let db = store_in(&tmp.path().join("db")).await;
+    let stored: Vec<Vec<u8>> = (0..10).map(|i| format!("k{i:02}").into_bytes()).collect();
+    table_at(&db, &stored, b"in a table", 1).await;
+    let mut committed = roble_format::batch::Batch::new();
+    committed.put(b"m", b"in the memtable").expect("put");
+    db.write_raw(&mut committed, true).await.expect("write");
+
+    let mut batch = db.indexed_batch();
+    batch.put(b"b", b"in the batch").expect("put");
+    batch.put(b"k01", b"over the store").expect("put");
+    batch.delete(b"k03").expect("delete");
+    batch.delete_range(b"k05", b"k08").expect("delete range");
+    batch.put(b"k06", b"put back").expect("put");
+
+    // Counted apart, so that a failure says which kind of lookup allocates.
+    let cases: [(&str, &[&[u8]]); 4] = [
+        ("in the batch", &[b"b", b"k01", b"k06"]),
+        ("in the store", &[b"k00", b"k09", b"m"]),
+        ("deleted by the batch", &[b"k03", b"k05", b"k07"]),
+        ("in neither", &[b"", b"a", b"k00!", b"k06!", b"z"]),
+    ];
+    let mut buf = GetBuf::new();
+    for (what, probes) in cases {
+        for how in [
+            Comparison::Equal,
+            Comparison::Floor,
+            Comparison::Ceiling,
+            Comparison::Lower,
+            Comparison::Higher,
+        ] {
+            const ROUNDS: u64 = 20;
+            let mut before = 0;
+            for round in 0..2 * ROUNDS {
+                // The first half warms the buffer, the tables and the cache.
+                if round == ROUNDS {
+                    before = allocs();
+                }
+                for probe in probes {
+                    let found = batch
+                        .get_into(probe, how, &mut buf)
+                        .await
+                        .expect("get_into");
+                    if how == Comparison::Equal {
+                        assert_eq!(found, what.starts_with("in the"), "{probe:?} is {what}");
+                    }
+                }
+            }
+            let made = allocs() - before;
+            assert_eq!(
+                made,
+                0,
+                "{how:?} of keys {what}: {ROUNDS} warm rounds of {} allocated {made} times",
+                probes.len()
+            );
+        }
+    }
+}
