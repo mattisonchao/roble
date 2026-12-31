@@ -62,7 +62,7 @@ use roble_format::manifest::{NewTable, VersionEdit};
 use crate::buf::WriteBuf;
 use crate::change::Change;
 use crate::env::{Disk, Fs};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::open::Db;
 use crate::version::VersionSet;
 
@@ -90,6 +90,15 @@ impl<F: Fs> Db<F> {
 
     /// The rotation proper, for a caller that already holds the permit.
     pub(crate) async fn rotate_inner(&self, _change: &Change<'_>) -> Result<String> {
+        // From a file's name, so it can be anything, and refused before
+        // anything is written when no iteration is left to supersede it.
+        let held = self.manifest_marker_iter();
+        let iter = held.checked_add(1).ok_or_else(|| {
+            Error::Corrupt(format!(
+                "the manifest marker is at iteration {held}, which leaves none for the next"
+            ))
+        })?;
+
         // The number is taken but not spent: nothing in memory moves until
         // the marker has. A crash before that leaves this MANIFEST an orphan,
         // which the next open moves the counter past and the sweep collects.
@@ -127,7 +136,6 @@ impl<F: Fs> Db<F> {
         // which reads the current marker from the directory and the current
         // MANIFEST from memory, would keep the new marker and delete the
         // MANIFEST it names.
-        let iter = self.manifest_marker_iter() + 1;
         let marker =
             match move_marker(self.fs(), &self.store.dir, MARKER_MANIFEST, iter, &filename).await {
                 Ok(marker) => marker,

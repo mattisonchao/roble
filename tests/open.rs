@@ -625,6 +625,73 @@ async fn a_marker_file_that_does_not_parse_is_refused() {
     }
 }
 
+/// A file numbered at or near `u64::MAX`, by its name or by the MANIFEST,
+/// leaves the store no numbers for the files it creates. No writer gets
+/// there. Adding one to such a number used to panic in a debug build.
+///
+/// A reader creates nothing, so it still opens.
+#[compio::test]
+async fn a_file_number_with_none_left_after_it_is_refused() {
+    let named = |name: String| Synth {
+        extra: vec![(name, Vec::new())],
+        ..Default::default()
+    };
+    let counted = |next_file_num, min_unflushed_log_num| {
+        let mut synth = Synth::default();
+        synth.edits[0].next_file_num = Some(next_file_num);
+        synth.edits[0].min_unflushed_log_num = Some(min_unflushed_log_num);
+        synth
+    };
+    for (case, synth) in [
+        // The name the fuzzer found.
+        ("an OPTIONS file", named(format!("OPTIONS-00{}", u64::MAX))),
+        (
+            "one short of it",
+            named(format!("OPTIONS-{}", u64::MAX - 1)),
+        ),
+        ("a log", named(roble_format::files::log_filename(u64::MAX))),
+        ("the counter", counted(u64::MAX, 0)),
+        ("the oldest log", counted(10, u64::MAX)),
+    ] {
+        let (env, dir) = synth.build().await;
+        roble::open_read_only(&env, &dir, roble::Options::new())
+            .await
+            .unwrap_or_else(|e| panic!("{case}: a reader is refused: {e}"));
+        match roble::open(&env, &dir).await {
+            Err(Error::Corrupt(m)) => {
+                assert!(m.contains("leaves no numbers"), "{case}: got: {m}");
+            }
+            other => panic!("{case}: expected Corrupt, got {other:?}"),
+        }
+    }
+}
+
+/// The manifest marker's iteration, which the MANIFEST a writable open moves
+/// to has to go past, is as much a number in a file's name.
+#[compio::test]
+async fn a_manifest_marker_with_no_iteration_left_after_it_is_refused() {
+    let (env, dir) = Synth {
+        manifest_marker: Some((u64::MAX, "MANIFEST-000001".to_string())),
+        ..Default::default()
+    }
+    .build()
+    .await;
+    roble::open_read_only(&env, &dir, roble::Options::new())
+        .await
+        .expect("a reader moves no marker");
+    let before = listing(env.sim(), &dir).await;
+    match roble::open(&env, &dir).await {
+        Err(Error::Corrupt(m)) => assert!(m.contains("leaves none for the next"), "got: {m}"),
+        other => panic!("expected Corrupt, got {other:?}"),
+    }
+    let mut after = listing(env.sim(), &dir).await;
+    after.retain(|name| !before.contains(name));
+    assert!(
+        !after.iter().any(|name| name.starts_with("MANIFEST-")),
+        "refused only after writing {after:?}"
+    );
+}
+
 #[compio::test]
 async fn a_directory_with_no_manifest_marker_is_not_a_database() {
     let (env, dir) = Synth {
