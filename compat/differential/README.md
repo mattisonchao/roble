@@ -233,6 +233,12 @@ before walks: adding them changed the mix of operations, so a seed no longer
 makes the history it made then, and seed 509 now passes with that fix
 reverted (`tests/range_del.rs` keeps the layout instead).
 
+CI found a reverse scan and `Lower` answering with range-deleted keys again,
+over two levels Pebble had split at the same key, each inside a deletion of
+its own (seed 1798503072, after a kill, so the seed alone does not replay it).
+Skipping past the older deletion moved the level above off the table that held
+the newer one. `tests/range_del.rs` keeps that layout too.
+
 Walks catch a scan that ignores its lower bound on a seek, or that turns from
 reverse to forward onto the key it is on, in the first walk of seed 3000.
 Snapshot reads catch, within the first three seeds from 3000, a memtable
