@@ -273,6 +273,76 @@ async fn an_unfinished_creation_is_finished_on_a_real_disk() {
     );
 }
 
+/// Writes a file into the directory behind the database's back.
+async fn write_beside(fs: &SimFs, path: &Path, bytes: &[u8]) {
+    let disk = fs.create(path).await.expect("create");
+    let (result, _) = disk.write(WriteBuf::new(bytes.to_vec()), 0, ()).await;
+    result.expect("write");
+    disk.sync(()).await.expect("sync");
+    disk.close().await.expect("close");
+}
+
+#[compio::test]
+async fn an_unfinished_creation_is_finished_beside_a_file_of_the_callers() {
+    // Oxia writes a file of its own into the directory before the open that
+    // creates the database. It is no sign of a database, so wherever the
+    // creation stops, the next open finishes it, and leaves the file alone.
+    let dir = PathBuf::from("/db");
+    let theirs = dir.join("oxia-key-encoding-format");
+    for n in 1.. {
+        let env = SimEnv::new();
+        let fs: &SimFs = env.sim();
+        fs.mkdir_all(&dir).await.expect("mkdir");
+        write_beside(fs, &theirs, b"theirs").await;
+        fs.sync_dir(&dir).await.expect("sync dir");
+
+        fs.fail_at(n);
+        let stopped = roble::open_with(&env, &dir, creating()).await.is_err();
+        fs.stop_failing();
+        if !stopped {
+            assert!(n > 1, "no operation failed");
+            break;
+        }
+
+        let db = roble::open_with(&env, &dir, creating())
+            .await
+            .unwrap_or_else(|e| panic!("stopped at operation {n}: {e}"));
+        drop(db);
+        let disk = fs
+            .open(&theirs, roble::Access::ReadOnly)
+            .await
+            .expect("the caller's file should still be there");
+        assert_eq!(disk.len().await.expect("len"), 6, "stopped at {n}");
+    }
+}
+
+#[compio::test]
+async fn creation_will_not_write_beside_a_current_file() {
+    // `CURRENT` names the MANIFEST of a database written before markers, so
+    // it is a database's file, though not one with a number to parse.
+    let env = SimEnv::new();
+    let dir = PathBuf::from("/db");
+    let fs: &SimFs = env.sim();
+    let db = roble::open_with(&env, &dir, creating())
+        .await
+        .expect("create");
+    drop(db);
+    fs.remove(&dir.join("marker.manifest.000001.MANIFEST-000001"))
+        .await
+        .expect("remove");
+    write_beside(fs, &dir.join("CURRENT"), b"MANIFEST-000001\n").await;
+    let before = listing(fs, &dir).await;
+
+    let err = roble::open_with(&env, &dir, creating())
+        .await
+        .expect_err("a directory with a CURRENT file is not a creation's leftovers");
+    assert!(
+        err.to_string().contains("will not create a database"),
+        "{err}"
+    );
+    assert_eq!(listing(fs, &dir).await, before);
+}
+
 #[compio::test]
 async fn creation_will_not_write_over_a_log_that_holds_a_write() {
     // The same files, but a write reached the log before the marker went

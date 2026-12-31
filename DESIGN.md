@@ -1379,12 +1379,14 @@ a checkpoint interrupted that way round is refused as soon as it holds data.
 **A directory holding a `marker.` file is refused rather than written into,
 unless it is a creation that did not finish.** A marker means either a database
 this would overwrite or a creation that stopped between its two markers. The
-second is told apart by holding nothing else: only the creation's own names —
-`LOCK`, `MANIFEST-000001`, `000002.log` and `marker.format-version.000001.016`
-— with the log empty. Such a directory holds nothing anyone wrote, so a
-creation finishes it, rewriting every file whole. Refusing it instead would
-leave a directory no open will ever read again: a failure between the
-markers, and every later `create_if_missing` open failed. Anything more — a table, a later iteration of
+second is told apart by holding no other database file: only the creation's own
+names — `LOCK`, `MANIFEST-000001`, `000002.log` and
+`marker.format-version.000001.016` — with the log empty. A file no database owns
+decides nothing and is left alone: Oxia keeps one of its own in the directory,
+written before the open that creates the database. Such a directory holds no
+write, so a creation finishes it, rewriting each of its own files whole. Refusing
+it instead would leave a directory no open will ever read again: a failure
+between the markers, and every later `create_if_missing` open failed. Anything more — a table, a later iteration of
 a marker, a log holding a write a database acknowledged before losing its
 manifest marker — is refused, and the operator clears the directory.
 
