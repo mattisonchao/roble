@@ -18,7 +18,8 @@
 //! few megabytes holds a small part of a store's keys: most of those searches
 //! find nothing, and each is a descent through the skiplist that compares some
 //! thirty keys. The filter answers most of them from one cache line. RocksDB
-//! has the same under `memtable_whole_key_filtering`.
+//! has the same under `memtable_whole_key_filtering`. A store has it when it
+//! asks for it ([`crate::Options::memtable_filter`]).
 //!
 //! It is a structure of its own rather than the tables' filter
 //! (`roble_format::filter`), whose layout is Pebble's and is built once from
@@ -42,7 +43,8 @@ const BITS_PER_ENTRY: usize = 8;
 /// The bits a key sets. Nine bits of a mixed hash pick each.
 const PROBES: u32 = 5;
 
-/// The user keys of a memtable, or none of them while it is small.
+/// The user keys of a memtable, or none of them while it is small or keeps no
+/// filter.
 #[derive(Default)]
 pub(crate) struct MemFilter {
     /// None until there are [`FROM`] entries, and a power of two after.

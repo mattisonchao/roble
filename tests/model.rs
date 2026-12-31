@@ -461,10 +461,13 @@ const MANY: u64 = 3000;
 /// kind of write, a batch, an indexed batch and the replay of a log. A key the
 /// filter did not know would read as its older version in a table, or as
 /// absent. The keys are read after every few batches, so between two times the
-/// filter is made again as well as after it.
+/// filter is made again as well as after it. Without one, the same.
 #[compio::test]
 async fn a_large_memtable_answers_what_a_btreemap_would() {
-    for seed in [1u64, 7, 20_261_228] {
+    for (seed, filter) in [1u64, 7, 20_261_228]
+        .into_iter()
+        .flat_map(|seed| [(seed, false), (seed, true)])
+    {
         let mut rng = Rng(seed);
         let env = SimEnv::new();
         let dir = PathBuf::from("/db");
@@ -472,6 +475,7 @@ async fn a_large_memtable_answers_what_a_btreemap_would() {
             Options::new()
                 .create_if_missing(true)
                 .disable_automatic_compactions(true)
+                .memtable_filter(filter)
         };
         let mut db = roble::open_with(&env, &dir, options()).await.expect("open");
         let mut model = Model::new();
@@ -530,13 +534,13 @@ async fn a_large_memtable_answers_what_a_btreemap_would() {
                     assert_eq!(
                         got.map(|f| f.value).as_ref(),
                         model.get(&k),
-                        "seed {seed} step {step}: key {n}"
+                        "seed {seed} filter {filter} step {step}: key {n}"
                     );
                     let got = snapshot.get(&k, Comparison::Equal).await.expect("get");
                     assert_eq!(
                         got.map(|f| f.value).as_ref(),
                         before.get(&k),
-                        "seed {seed} step {step}: key {n} in the snapshot"
+                        "seed {seed} filter {filter} step {step}: key {n} in the snapshot"
                     );
                 }
                 // The other comparisons land on keys other than the one asked
@@ -553,7 +557,7 @@ async fn a_large_memtable_answers_what_a_btreemap_would() {
                         assert_eq!(
                             got.map(|f| (f.key, f.value)),
                             expected(&model, &probe, how),
-                            "seed {seed} step {step}: {how:?} of {probe:02x?}"
+                            "seed {seed} filter {filter} step {step}: {how:?} of {probe:02x?}"
                         );
                     }
                 }

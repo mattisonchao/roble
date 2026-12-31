@@ -173,6 +173,8 @@ pub struct Memtable {
     /// Not in [`Memtable::bytes`], which leaves out the records' headers and
     /// links too: it is one to two bytes an entry, and they are some twenty.
     filter: MemFilter,
+    /// Whether it keeps one ([`Memtable::filtered`]).
+    filtered: bool,
 }
 
 /// How large an arena grows the ordinary way before it goes straight to its
@@ -238,6 +240,7 @@ impl Memtable {
             reserved: 0,
             key: Vec::new(),
             filter: MemFilter::default(),
+            filtered: false,
             // A zero seed would leave the generator stuck, so it is nudged.
             rng: if seed == 0 {
                 0x9e37_79b9_7f4a_7c15
@@ -269,6 +272,19 @@ impl Memtable {
             budget: if budget < ARENA_LIMIT { budget } else { 0 },
             ..Self::new(seed)
         }
+    }
+
+    /// Whether to keep a filter of its user keys, before anything is in it
+    /// ([`crate::Options::memtable_filter`]).
+    ///
+    /// A memtable with no budget has none either way. It is a batch's index,
+    /// whose lookups do not ask a filter, or that of a store whose budget is
+    /// more than an arena holds ([`Memtable::with_budget`]), which says nothing
+    /// of how large to make it.
+    pub fn filtered(mut self, on: bool) -> Self {
+        debug_assert_eq!(self.count, 0, "entries the filter would not know");
+        self.filtered = on && self.budget != 0;
+        self
     }
 
     /// Room in the arena for `more` bytes, before they are appended.
@@ -557,13 +573,8 @@ impl Memtable {
     /// the 260,000 entries of a 64 MiB memtable. So it doubles only while the
     /// memtable is small, and past [`GROW_TO_BUDGET_PAST`] it goes at once to
     /// what the arena will hold ([`Memtable::whole`]), as the arena does.
-    ///
-    /// A memtable with no budget has none. It is a batch's index, whose lookups
-    /// do not ask a filter, or that of a store whose budget is more than an arena
-    /// holds ([`Memtable::with_budget`]), which says nothing of how large to make
-    /// it.
     fn remember(&mut self, me: u32) {
-        if self.budget == 0 {
+        if !self.filtered {
             return;
         }
         let mut filter = std::mem::take(&mut self.filter);
@@ -596,6 +607,12 @@ impl Memtable {
     /// definitive; true may be wrong. It says nothing of the range deletions.
     pub(crate) fn may_contain(&self, user_key: &[u8]) -> bool {
         self.filter.may_contain(user_key)
+    }
+
+    /// Whether it has a filter by now.
+    #[cfg(test)]
+    pub(crate) fn has_filter(&self) -> bool {
+        self.filter.lines() > 0
     }
 
     /// Its range deletions, sorted by start key.
@@ -1120,7 +1137,7 @@ mod tests {
 
     #[test]
     fn the_filter_knows_every_entry_as_the_memtable_grows() {
-        let mut t = Memtable::with_budget(1, MEMTABLE_SIZE as usize);
+        let mut t = Memtable::with_budget(1, MEMTABLE_SIZE as usize).filtered(true);
         let user = |i: u64| format!("key-{:06}", i * 7919 % 100_003).into_bytes();
         for i in 0..5000 {
             let kind = if i % 3 == 0 { Kind::Delete } else { Kind::Set };
@@ -1143,8 +1160,8 @@ mod tests {
     #[test]
     fn a_large_memtable_makes_its_filter_again_only_once() {
         for budget in [4 << 20, 32 << 20] {
-            let mut t = Memtable::with_budget(1, budget);
-            let mut index = Memtable::new(1);
+            let mut t = Memtable::with_budget(1, budget).filtered(true);
+            let mut index = Memtable::new(1).filtered(true);
             let mut made = Vec::new();
             let mut i = 0;
             while t.bytes() < budget {
