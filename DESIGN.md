@@ -991,6 +991,13 @@ records no sequence numbers to skip them by, and holds a memtable's worth. A
 point lookup of a deleted key stops at the tombstone in the same way, reading
 no block of the tables it makes too old (`get` above).
 
+**A range that ends where it starts, or before, deletes nothing, and is no
+error.** Pebble's `DeleteRange` takes one without looking, so a log Pebble wrote
+can hold one, and a Go batch has bytes for it that a roble batch has to match
+(`write` above). So the batch writes it, it takes its sequence number, and the
+memtable drops it, as Pebble does on reading its range deletions
+(`keyspan.Fragmenter.Add`). A table holds none, and its writer refuses one.
+
 ### Iterators
 
 Forward and reverse, bounded, over a snapshot. `seek_ge` / `seek_lt` /
@@ -1947,6 +1954,14 @@ it (§5), at the rate the records of its first megabyte paid for bookkeeping.
 The load's peak fell to 141–149 MiB, and YCSB C's in cache to 229 MiB, or 233
 with the pad (`bench/`).
 
+**A budget of 4 GiB or more gives the arena no size to go to.** Its offsets run
+out before a memtable holds that much (§6), and the largest such budget,
+`u64::MAX`, is how a caller turns the budget off. So it counts as none, and the
+arena grows as a `Vec` does all the way. It also does when the allocator
+refuses what a smaller budget comes to, as it may when that is more than the
+machine has: the memtable may never hold that much, so a refusal does not end
+the process.
+
 ### Where a warm scan step goes
 
 **On Linux, a scan step is CPU-bound, and what it costs is the work done in
@@ -2147,7 +2162,9 @@ stacked on one span only the newest is written. The keys a dropped tombstone
 hid in the merge are dropped all the same. The output is split at `Options::target_file_size` — 2 MiB
 for L0 and twice that for each level below, as Pebble's `TargetFileSizes` —
 and a tombstone straddling a split is clipped at it, so the tables either side
-meet at one user key rather than overlapping across it.
+meet at one user key rather than overlapping across it. A compaction out of L0
+also ends an output at each L1 table it leaves in place, whatever the output's
+size.
 
 **A compaction out of L0 never leaves behind an older L0 table that overlaps
 one it takes.** Two things take a deeper level's keys to be the older ones:
@@ -2160,21 +2177,123 @@ stays in L0, and a scan hides a key that `get` finds. `pick()` takes L0 whole.
 would leave such a table behind. Pebble's base compaction keeps the same rule
 by growing over the older tables (`internal/manifest/l0_sublevels.go`).
 
+**A compaction out of L0 leaves an L1 table where it is, unread, if L0 has
+neither a key nor a range deletion in its range.** It used to merge every L1
+table between L0's first key and its last. A flush writes one table of
+whatever came in since the last flush, so where writes land far apart that
+table reaches over most of L1. Oxia stores a notification with each write,
+under a key that sorts far from the data, so there each L0 table spans the
+whole key space, and each compaction rewrote all of L1, the old notifications
+with it, for the few tables that had something new. Pebble also takes every
+table of its base level between the two ends (`setupInputs` in
+`compaction_picker.go`); it keeps the ends closer by splitting a flush into
+several tables (`FlushSplitBytes`).
+
+- **What decides it** (`Db::touched` in `src/compact.rs`) is a look at L0's
+  range deletions and a seek in each L0 table. The key a seek finds answers
+  for every L1 table before that key, so the tables that lie in one gap
+  between L0's keys, as old notifications do, cost one seek together. This
+  reads blocks, so it comes after the tables are claimed and the permit is let
+  go, where no flush waits behind it. The claim covers the tables that stay.
+- **No output spans a table that stays**, or L1's tables would overlap. The
+  merge ends one at each of them. It does so past its last key too, where only
+  range deletions are left to write: some may lie between two tables that
+  stay, or after the last.
+- **L1 holds more tables, and smaller ones**, because an output also ends
+  where its size would not have ended it.
+
+Counted on the simulated filesystem over 60,000 batches at Oxia's settings,
+each 100 overwrites and a notification: compactions read 2.4 bytes and wrote
+1.5 for each byte flushed, where they had read 5.5 and written 4.6, and rising
+as L1 filled. L1 ended with 125 tables for 50 MB, where it had ended with 12.
+A store flushed little and often ends with far more. After 3,000 flushes of
+14 KB, L1 held 1,249 tables with a median of 2 KB, where it had held 2: each
+compaction adds a table past the last one, and a table is merged again only
+once L0 has something for it.
+
+How much it saves depends on how much of L1 is such tables. The bench's mix
+with notifications (N, in `bench/README.md`) became 2.05 times as fast over
+20 MiB of records, for half the CPU an operation, and 1.07 times over 200 MiB,
+which fill L1 by themselves. YCSB's mixes, whose writes go everywhere, run as
+they did.
+
 **Below L0 a compaction takes one table: the one whose overlap with the level
 below is the smallest share of its own size.** That overlap is what the merge
 reads and writes again besides the table, so this is the pick that moves a
 byte down for the fewest bytes written. It is RocksDB's `kMinOverlappingRatio`,
 and Pebble's `pickCompactionSeedFile` picks the same way. The share is
-compared by cross-multiplying, as the levels' scores are, and a tie goes to
-the lower file number.
+compared by cross-multiplying, as the levels' scores are.
 
-It replaced taking the largest table, which looked like the cheaper rule and
-was not. A merge cuts its outputs by an estimate that leaves out the filter it
-writes afterwards, so a table's size grows with the entries it holds. Where
-writes land at many places at once, the tables holding the most are the ones
-spread widest over the key space. An index that appends under thousands of
-prefixes at once, each at its own end of the key space, showed what that does. Over 100 million batches the largest
-pick locked onto the two ends of the key space:
+A tie goes to the largest table, and between tables of one size to the lower
+file number. Most ties are between tables that meet nothing below. Those cost
+the same to move for each of their bytes, and the largest takes the level
+furthest down in one compaction. The file number used to decide alone, and it
+kept the wrong tables in L1. One that compactions out of L0 leave in place
+keeps its number and costs nothing where it is, yet it went first, and the
+tables that each compaction writes again stayed. A load in key order leads
+there, because L1 and L2 then hold different stretches of keys. Counted on the
+simulated filesystem over 4,000,000 small records so loaded, with a
+notification for every 20: in the next million overwrites, compactions wrote
+5.8 bytes for each byte flushed, where they had written 11.6.
+
+**A table of L1 that costs more to keep than to move goes before any other.**
+Every compaction out of L0 writes the L1 tables it has keys for again, and the
+share below says nothing of that. As overwrites go on, L2 comes to hold
+records from all over the key range. A table of records in L1 then always
+meets some of them, while one of old notifications still meets nothing. By the
+share alone the notifications went down, where they had cost nothing, until L1
+held little but records, and from the fifth million overwrites on compactions
+wrote 14 bytes for each byte flushed whichever way ties went.
+
+Both costs are in bytes read of the level below for each byte that goes down
+into it. Moving a table costs its share. Keeping it costs what the last
+compaction out of L0 read of L1 for each byte it took out of L0, or nothing if
+that one did not write the table again. The fewer bytes of such tables L1
+holds, the less each compaction out of L0 reads, and the more of L2 each of
+them lies over. With writes spread evenly the two costs have the same product
+whatever L1 holds, so their sum is the smallest where they are equal. That is
+where such a table stops going first.
+
+- **A table's sequence numbers tell** whether the last compaction out of L0
+  wrote it again. All the keys L1 had before are older than those that came
+  out of L0, and such a table holds both.
+- **The store remembers three numbers** of that compaction (`OutOfL0` in
+  `src/pick.rs`): the oldest sequence number it took out of L0, and the bytes
+  it read of L0 and of L1. They change only when the next one lands, and so
+  only along with the version, and a seeded run replays them. They are not on
+  the disk, so a store that has just opened goes by the share alone until it
+  has compacted L0 once.
+- **One compaction stands for those to come.** One unlike the others sways the
+  picks until the next, which is as many tables as it takes to bring L1 back
+  under its allowance.
+
+Counted as above, compactions write 7.4 bytes for each byte flushed in the
+first million overwrites, more than the 5.8 they wrote by the share and the
+size alone, and 5.9 to 6.5 in each one after, where they had come to write 14.
+L1 ends with 17 MB of records and 49 of notifications, where it had ended with
+66 and 1. Over 285 MB of larger records they write 11, where they had written
+13. Where L0 has keys for every table of L1, all of them are written again and
+the share decides, as before. Inserts in key order settle at about 2.5 bytes,
+as before, but after 5 million records and not 9 million. Until then old
+notifications pile up in L1, and they write less than 2.
+
+The bench's mix with notifications ran 1.32 to 1.68 times as fast in three
+rounds, for half the bytes written, over 640,000 records (90 MiB) with a 4 MiB
+memtable and L0 compacted at two layers, as Oxia does. The bench has no flag
+for the layers, so its `src/engine.rs` was built with
+`l0_compaction_threshold(2)`. At four layers, roble's default, a compaction
+out of L0 takes twice as much, so L1 may hold more records before the two
+costs meet. There the mix ran as before, within the noise, over 20, 200 and
+850 MiB. In YCSB's A to F, over 200 MiB, it changed no pick.
+
+The smallest share replaced taking the largest table, which looked like the
+cheaper rule and was not. A merge cuts its outputs by an estimate that leaves
+out the filter it writes afterwards, so a table's size grows with the entries
+it holds. Where writes land at many places at once, the tables holding the
+most are the ones spread widest over the key space. An index that appends
+under thousands of prefixes at once, each at its own end of the key space,
+showed what that does. Over 100 million batches the largest pick locked onto
+the two ends of the key space:
 
 - An L1 table it picked overlapped 31 to 40 times its size in L2, against a
   level mean of 7 to 8.
@@ -2760,7 +2879,11 @@ in both directions.
   deletes, range deletes, gets under every comparison, scans forward and
   reverse, flushes, compactions and reopens, checked against a `BTreeMap`, with
   a tiny cache and tiny memtables so flush, eviction and compaction happen
-  constantly.
+  constantly. `tests/model.rs` has a second sequence for the L1 tables that a
+  compaction out of L0 leaves in place (§9): flushes that reach over all of L1
+  with keys for little of it, and range deletions from one L1 table's bound to
+  another's. CI runs 40 seeds; `ROBLE_MODEL_SEEDS` runs more, and
+  `ROBLE_MODEL_SEED` replays one.
 - **Invariant checker** after every step: levels in key order and
   non-overlapping above L0,
   sublevels consistent, every file referenced by the current version present on
@@ -2848,11 +2971,11 @@ in both directions.
   after its apply is caught at once with the log on. CI runs two seconds a
   pass; `ROBLE_STRESS_SECS` runs longer.
 - **Benchmarks** on Oxia's shape: small records, a store per shard, batches per
-  write, floor lookups, scans both ways, short range scans, YCSB's six mixes and
-  a checkpoint. `bench/` runs roble, encina and RocksDB, each engine in a process
-  of its own so the CPU time and the memory reported are its alone, and all
-  deriving their keys, values and lookup order from one seed with the same
-  generator.
+  write, floor lookups, scans both ways, short range scans, YCSB's six mixes,
+  one with Oxia's notifications, and a checkpoint. `bench/` runs roble, encina
+  and RocksDB, each engine in a process of its own so the CPU time and the
+  memory reported are its alone, and all deriving their keys, values and lookup
+  order from one seed with the same generator.
 
   **There is no Go Pebble row.** There was one, from a driver under
   `harness/bench` written to these phases and this key shape, and it has been
@@ -3136,7 +3259,8 @@ Stated rather than quietly decided:
   count, so the shape is not what is costing the reads. It remains a question
   about what Go Pebble will do with a shard roble shaped, not about speed.
   Which table a level gives up has since stopped being one: that is Pebble's
-  rule now, because the largest table cost about five times the writes (§9).
+  rule now, because the largest table cost about five times the writes. Only
+  L1's tables that cost more to keep than to move go before it (§9).
 - **What a cold read costs**, which the benchmark asked rather than answered.
   `bench/`'s `get-cold` phase closes every store, opens it again and does one
   point lookup, which is the state a shard Oxia has just been handed is in.
