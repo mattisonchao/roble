@@ -35,6 +35,30 @@
 //! have no quarrel with the removal — their files keep their bytes until the
 //! last reader goes, exactly as under the obsolete sweep.
 //!
+//! **Emptied before it is removed, so that a destroy can stop anywhere.** The
+//! files go one at a time, and a process can die between two of them. Left
+//! with a part of them, a database looks like one that was damaged, and no
+//! open would take it again. So the first step says that it holds nothing: a
+//! MANIFEST with no table in it and every log retired, made current as a
+//! rotation makes one, by its marker. From there each step leaves a directory
+//! an open has always known how to read:
+//!
+//! 1. Before the marker is durable, the whole database.
+//! 2. After it, an empty one. What is left of the old files is obsolete, and
+//!    an open sweeps it. They go now, with the format marker, which an open
+//!    writes again for a database that holds nothing.
+//! 3. Once they are durably gone, the manifest marker. An older one that a
+//!    crash brought back would be current again. What stays is a creation that
+//!    did not finish (`crate::create`), which is why the MANIFEST takes that
+//!    one's number. It is free: an open database has rotated past it.
+//! 4. Once that is durable, the rest: that MANIFEST, the caller's own files
+//!    and `LOCK`.
+//!
+//! So an open with [`create_if_missing`](crate::Options::create_if_missing)
+//! finds the whole database or an empty one, and can destroy it again. Nothing
+//! is written that Pebble does not read the same way, and a database that lost
+//! files any other way is refused as before.
+//!
 //! **The lock last.** `destroy` takes the store by value, so the directory's
 //! lock is held until the last file is gone and released on the way out. For
 //! as long as anything is left there is still an owner, so nothing can open
@@ -57,9 +81,16 @@
 //! what it needs again, and what matters is that every file the database
 //! consisted of, `LOCK` included, is gone.
 
+use std::rc::Rc;
+
+use roble_format::files::{self, MARKER_MANIFEST};
+
 use crate::env::Fs;
 use crate::error::Result;
 use crate::open::Db;
+use crate::version::{BYTEWISE_COMPARER, Version, VersionSet};
+
+const LOCK: &str = "LOCK";
 
 impl<F: Fs> Db<F> {
     /// Removes every file of this database, consuming the store.
@@ -68,6 +99,12 @@ impl<F: Fs> Db<F> {
     /// [`Db::close`] does.
     ///
     /// Returns the names of the files it removed.
+    ///
+    /// One that fails, or that the process does not live to finish, leaves the
+    /// whole database or an empty one. [`open_with`](crate::open_with) takes
+    /// either with [`create_if_missing`](crate::Options::create_if_missing),
+    /// and the store it gives can be destroyed again. It writes a small file
+    /// first, so it needs a disk that is not full.
     ///
     /// The database's directory is left behind, empty: see the module's
     /// documentation for that and for the order of what follows. A
@@ -83,9 +120,9 @@ impl<F: Fs> Db<F> {
         // below were removed would write a table into a database that is
         // supposed to be gone.
         self.wind_down().await;
-        let names: Vec<String> = self
-            .fs()
-            .list(&self.store.dir)
+        let (fs, dir) = (self.fs(), &self.store.dir);
+        let names: Vec<String> = fs
+            .list(dir)
             .await?
             .iter()
             .filter(|e| !e.is_dir)
@@ -96,10 +133,40 @@ impl<F: Fs> Db<F> {
             self.forget_reader(file_num);
         }
 
-        let mut removed = Vec::with_capacity(names.len());
-        for name in names {
-            self.fs().remove(&self.store.dir.join(&name)).await?;
-            removed.push(name);
+        // 1. Nothing in it any more.
+        let iter = self.next_manifest_marker_iter()?;
+        let next = self.version_set().next_file_num;
+        let empty = VersionSet {
+            comparer_name: BYTEWISE_COMPARER.to_string(),
+            min_unflushed_log_num: next,
+            next_file_num: next + 1,
+            last_seq_num: 0,
+            version: Rc::new(Version::new()),
+        };
+        let manifest = crate::create::write_manifest(fs, dir, &empty).await?;
+        // Before the marker that names it.
+        fs.sync_dir(dir).await?;
+        let marker = crate::rotate::move_marker(fs, dir, MARKER_MANIFEST, iter, &manifest).await?;
+
+        // 2. What it held. An older MANIFEST may have had the new one's name.
+        let (held, mut rest): (Vec<&String>, Vec<&String>) = names
+            .iter()
+            .filter(|&n| *n != manifest)
+            .partition(|n| files::is_database_file(n) && *n != LOCK);
+        for name in held {
+            fs.remove(&dir.join(name)).await?;
+        }
+        fs.sync_dir(dir).await?;
+
+        // 3. That there is a database.
+        fs.remove(&dir.join(&marker)).await?;
+        fs.sync_dir(dir).await?;
+
+        // 4. The rest, the lock last.
+        rest.push(&manifest);
+        rest.sort_by_key(|n| *n == LOCK);
+        for name in rest {
+            fs.remove(&dir.join(name)).await?;
         }
         // Synced, which the obsolete sweep does not bother with. An obsolete
         // file that comes back after a crash is collected by the next sweep;
@@ -107,7 +174,7 @@ impl<F: Fs> Db<F> {
         // holding data it would then open and serve. `tests/destroy.rs`
         // crashes after a destroy, and the simulated filesystem brings back
         // a name removed since its directory was last synced, as a crash does.
-        self.fs().sync_dir(&self.store.dir).await?;
-        Ok(removed)
+        fs.sync_dir(dir).await?;
+        Ok(names)
     }
 }

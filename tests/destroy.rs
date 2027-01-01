@@ -19,10 +19,13 @@
 //! replay, no reader still holding bytes the filesystem could reclaim, and no
 //! table written by a flush nobody asked for.
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::task::{Context, Waker};
 
 use roble::sim::{SimEnv, SimFs};
-use roble::{Caches, Disk, Fs, Options, WriteBuf};
+use roble::{Caches, Comparison, Disk, Fs, Options, WriteBuf};
 use roble::{DEFAULT_BLOCK_BYTES, DEFAULT_OPEN_TABLES};
 use roble_format::batch::Batch;
 
@@ -221,4 +224,208 @@ async fn a_destroyed_database_stays_gone_after_a_crash() {
     roble::open(&env, &dir)
         .await
         .expect_err("a destroyed directory is not a database, after a crash either");
+}
+
+/// Every file of `fs` under `dir`, with the bytes a crash leaves it.
+async fn durable(fs: &SimFs, dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    let mut files = BTreeMap::new();
+    for name in listing(fs, dir).await {
+        let bytes = fs.durable(&dir.join(&name)).expect("a file that is listed");
+        files.insert(name, bytes);
+    }
+    files
+}
+
+/// A filesystem holding `files`, all of them durable.
+async fn holding(files: &BTreeMap<String, Vec<u8>>, dir: &Path) -> SimEnv {
+    let env = SimEnv::new();
+    let fs = env.sim();
+    fs.mkdir_all(dir).await.expect("mkdir");
+    for (name, bytes) in files {
+        let disk = fs.create(&dir.join(name)).await.expect("create");
+        let (result, _) = disk.write(WriteBuf::new(bytes.clone()), 0, ()).await;
+        result.expect("write");
+        disk.sync(()).await.expect("sync");
+        disk.close().await.expect("close");
+    }
+    fs.sync_dir(dir).await.expect("sync dir");
+    env
+}
+
+/// The file Oxia keeps of its own beside a database.
+const THEIRS: &str = "oxia-key-encoding-format";
+
+/// Without background tasks: a destroy waits for them to end, and the one poll
+/// that [`stopped`] gives it would stop there, before any operation.
+fn options() -> Options<SimFs> {
+    Options::new()
+        .create_if_missing(true)
+        .background_tasks(false)
+}
+
+/// More operations than a destroy of [`a_database`] has.
+const MANY: u64 = 60;
+
+/// A database with a table, a log that holds a write, and one of the caller's
+/// files.
+async fn a_database(dir: &Path) -> SimEnv {
+    let env = SimEnv::new();
+    let fs: &SimFs = env.sim();
+    let db = roble::open_with(&env, dir, options())
+        .await
+        .expect("create");
+    db.put(b"flushed", b"v").await.expect("put");
+    db.flush().await.expect("flush");
+    db.put(b"logged", b"v").await.expect("put");
+    drop(db);
+    fs.create(&dir.join(THEIRS)).await.expect("create");
+    fs.sync_dir(dir).await.expect("sync dir");
+    env
+}
+
+/// What is left opens as the whole database or an empty one, takes a write
+/// that the next open finds, and can be destroyed.
+async fn finishes(env: &SimEnv, dir: &Path, when: &str) -> bool {
+    let fs = env.sim();
+    let theirs = listing(fs, dir).await.iter().any(|n| n == THEIRS);
+    let db = roble::open_with(env, dir, options())
+        .await
+        .unwrap_or_else(|e| panic!("{when}: {e}"));
+    let held = [
+        db.get(b"flushed", Comparison::Equal).await.expect("get"),
+        db.get(b"logged", Comparison::Equal).await.expect("get"),
+    ]
+    .map(|found| found.is_some());
+    assert_eq!(held[0], held[1], "{when}: a part of the database is left");
+    db.put(b"new", b"v").await.expect("put");
+    drop(db);
+    assert_eq!(
+        listing(fs, dir).await.iter().any(|n| n == THEIRS),
+        theirs,
+        "{when}: the open took the caller's file"
+    );
+
+    let db = roble::open_with(env, dir, options())
+        .await
+        .unwrap_or_else(|e| panic!("{when}, opened again: {e}"));
+    for (key, there) in [
+        (&b"new"[..], true),
+        (b"flushed", held[0]),
+        (b"logged", held[0]),
+    ] {
+        let found = db.get(key, Comparison::Equal).await.expect("get");
+        assert_eq!(found.is_some(), there, "{when}: {}", key.escape_ascii());
+    }
+    db.destroy()
+        .await
+        .unwrap_or_else(|e| panic!("{when}, destroyed again: {e}"));
+    assert!(listing(fs, dir).await.is_empty(), "{when}");
+    held[0]
+}
+
+/// How a destroy stops short of its `n`th operation.
+#[derive(Clone, Copy, Debug)]
+enum Stop {
+    /// The operation fails.
+    Failure,
+    /// The process dies.
+    Kill,
+}
+
+/// Runs a destroy that stops at operation `n`, and says whether there was one.
+async fn stopped(env: &SimEnv, dir: &Path, stop: Stop, n: u64) -> bool {
+    let db = roble::open_with(env, dir, options()).await.expect("open");
+    // One a sweep failed to remove, under the name the destroy's own takes.
+    let fs = env.sim();
+    fs.create(&dir.join("MANIFEST-000001"))
+        .await
+        .expect("create");
+    fs.sync_dir(dir).await.expect("sync dir");
+    match stop {
+        Stop::Failure => {
+            env.sim().fail_at(n);
+            let stopped = db.destroy().await.is_err();
+            env.sim().stop_failing();
+            stopped
+        }
+        Stop::Kill => {
+            let before = env.sim().ops();
+            env.sim().pause_at(n);
+            let mut destroy = std::pin::pin!(db.destroy());
+            let mut cx = Context::from_waker(Waker::noop());
+            let stopped = destroy.as_mut().poll(&mut cx).is_pending();
+            if stopped {
+                assert_eq!(env.sim().ops(), before + n - 1, "stopped elsewhere");
+            }
+            stopped
+        }
+    }
+}
+
+#[compio::test]
+async fn a_destroy_that_stopped_is_finished_by_the_next() {
+    let dir = PathBuf::from("/db");
+    for stop in [Stop::Failure, Stop::Kill] {
+        let (mut whole, mut empty) = (0, 0);
+        for n in 1.. {
+            assert!(n < MANY, "{stop:?}: the destroy never gets to its end");
+            let env = a_database(&dir).await;
+            if !stopped(&env, &dir, stop, n).await {
+                break;
+            }
+            match finishes(&env, &dir, &format!("{stop:?} at operation {n}")).await {
+                true => whole += 1,
+                false => empty += 1,
+            }
+        }
+        assert!(
+            whole > 0 && empty > 8,
+            "{stop:?}: {whole} whole, {empty} empty"
+        );
+    }
+}
+
+/// A crash keeps any part of what was not synced, not all of it or none: each
+/// name made or removed since the directory's last sync may be there or not.
+#[compio::test]
+async fn a_destroy_that_a_crash_stopped_is_finished_by_the_next() {
+    let dir = PathBuf::from("/db");
+    let mut tried = BTreeSet::new();
+    let (mut whole, mut empty) = (0, 0);
+    for n in 1.. {
+        assert!(n < MANY, "the destroy never gets to its end");
+        let env = a_database(&dir).await;
+        if !stopped(&env, &dir, Stop::Kill, n).await {
+            break;
+        }
+        let after = durable(env.sim(), &dir).await;
+        env.sim().crash();
+        let before = durable(env.sim(), &dir).await;
+        let unsure: Vec<&String> = before
+            .keys()
+            .filter(|name| !after.contains_key(*name))
+            .chain(after.keys().filter(|name| !before.contains_key(*name)))
+            .collect();
+
+        assert!(unsure.len() <= 10, "too many to try: {unsure:?}");
+        for kept in 0..1u32 << unsure.len() {
+            let mut files = before.clone();
+            files.extend(after.clone());
+            for (i, name) in unsure.iter().enumerate() {
+                if kept & (1 << i) == 0 {
+                    files.remove(*name);
+                }
+            }
+            let names: Vec<String> = files.keys().cloned().collect();
+            if tried.insert(names.clone()) {
+                let env = holding(&files, &dir).await;
+                match finishes(&env, &dir, &format!("crash at operation {n}, {names:?}")).await {
+                    true => whole += 1,
+                    false => empty += 1,
+                }
+            }
+        }
+    }
+    // The old files alone, each there or not once it has gone.
+    assert!(whole > 0 && empty > 32, "{whole} whole, {empty} empty");
 }
