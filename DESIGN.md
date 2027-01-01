@@ -1241,12 +1241,13 @@ at a time, and a database left with a part of them would look like a damaged one
 and be refused for good. Oxia opens a shard's store to delete it, so it could
 never delete that one. So a destroy first makes the database an empty one, by a
 MANIFEST with no table in it and every log retired, which its marker makes
-current as in a rotation. Then go the old files with the format marker, then the
-manifest marker, then the rest, `LOCK` last, with the directory synced between.
-A stop leaves the whole database, an empty one whose obsolete files an open
-sweeps, or a creation that did not finish ("Creating a database"). Each is a
-directory an open took before, and Pebble too, so nothing new is accepted: a
-database that lost files without a destroy is refused as ever.
+current as in a rotation. Both are numbered past everything in the directory, so
+nothing the database consists of is written over. Then go the old files with the
+format marker, then the manifest marker, then the rest, `LOCK` last, with the
+directory synced between. A stop leaves the whole database, an empty one whose
+obsolete files an open sweeps, or no marker and a MANIFEST that nothing names,
+beside which a creation writes a new one. Open and create took each of these
+before, and Pebble does too, so neither accepts anything new.
 
 `disk_usage()` is Oxia's `DiskSpaceUsage`: the bytes of every file in the
 directory, which is the measurement `roble.disk.size` reports and the call that

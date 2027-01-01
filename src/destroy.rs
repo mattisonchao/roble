@@ -40,24 +40,31 @@
 //! with a part of them, a database looks like one that was damaged, and no
 //! open would take it again. So the first step says that it holds nothing: a
 //! MANIFEST with no table in it and every log retired, made current as a
-//! rotation makes one, by its marker. From there each step leaves a directory
-//! an open has always known how to read:
+//! rotation makes one, by its marker. Each step leaves a directory an open
+//! took before there was any of this:
 //!
-//! 1. Before the marker is durable, the whole database.
+//! 1. Before the marker is durable, the whole database. Nothing it consists of
+//!    is written over: the MANIFEST's number and the marker's iteration are
+//!    past every one in the directory. The store's own counters are not enough
+//!    for that, as a rotation that failed at its last step leaves both files
+//!    there and the counters where they were.
 //! 2. After it, an empty one. What is left of the old files is obsolete, and
 //!    an open sweeps it. They go now, with the format marker, which an open
 //!    writes again for a database that holds nothing.
 //! 3. Once they are durably gone, the manifest marker. An older one that a
-//!    crash brought back would be current again. What stays is a creation that
-//!    did not finish (`crate::create`), which is why the MANIFEST takes that
-//!    one's number. It is free: an open database has rotated past it.
+//!    crash brought back would be current again. Without a marker there is no
+//!    database, and a creation writes one beside the MANIFEST that stays and
+//!    sweeps it.
 //! 4. Once that is durable, the rest: that MANIFEST, the caller's own files
 //!    and `LOCK`.
 //!
+//! A `CURRENT` file goes before all of it. Nothing reads one beside the
+//! markers, but a database with no format marker is refused for it.
+//!
 //! So an open with [`create_if_missing`](crate::Options::create_if_missing)
-//! finds the whole database or an empty one, and can destroy it again. Nothing
-//! is written that Pebble does not read the same way, and a database that lost
-//! files any other way is refused as before.
+//! finds the whole database, as far as it was durable, or an empty one, and
+//! can destroy it again. Pebble reads each of them the same way. What an open
+//! refuses does not change.
 //!
 //! **The lock last.** `destroy` takes the store by value, so the directory's
 //! lock is held until the last file is gone and released on the way out. For
@@ -86,11 +93,12 @@ use std::rc::Rc;
 use roble_format::files::{self, MARKER_MANIFEST};
 
 use crate::env::Fs;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::open::Db;
 use crate::version::{BYTEWISE_COMPARER, Version, VersionSet};
 
 const LOCK: &str = "LOCK";
+const CURRENT: &str = "CURRENT";
 
 impl<F: Fs> Db<F> {
     /// Removes every file of this database, consuming the store.
@@ -101,7 +109,7 @@ impl<F: Fs> Db<F> {
     /// Returns the names of the files it removed.
     ///
     /// One that fails, or that the process does not live to finish, leaves the
-    /// whole database or an empty one. [`open_with`](crate::open_with) takes
+    /// whole database, as far as it was durable, or an empty one. [`open_with`](crate::open_with) takes
     /// either with [`create_if_missing`](crate::Options::create_if_missing),
     /// and the store it gives can be destroyed again. It writes a small file
     /// first, so it needs a disk that is not full.
@@ -134,24 +142,35 @@ impl<F: Fs> Db<F> {
         }
 
         // 1. Nothing in it any more.
-        let iter = self.next_manifest_marker_iter()?;
-        let next = self.version_set().next_file_num;
+        let num = names
+            .iter()
+            .filter_map(|n| files::parse_filename(n))
+            .map(|p| p.file_num.saturating_add(1))
+            .fold(self.version_set().next_file_num, u64::max);
+        let iter = files::current_marker(names.iter().map(String::as_str), MARKER_MANIFEST)?
+            .map_or(Some(1), |held| held.iter.checked_add(1))
+            .ok_or_else(|| {
+                Error::Corrupt("no iteration is left for the manifest marker".to_string())
+            })?;
         let empty = VersionSet {
             comparer_name: BYTEWISE_COMPARER.to_string(),
-            min_unflushed_log_num: next,
-            next_file_num: next + 1,
+            min_unflushed_log_num: num,
+            next_file_num: num.saturating_add(1),
             last_seq_num: 0,
             version: Rc::new(Version::new()),
         };
-        let manifest = crate::create::write_manifest(fs, dir, &empty).await?;
+        if names.iter().any(|n| n == CURRENT) {
+            fs.remove(&dir.join(CURRENT)).await?;
+        }
+        let manifest = crate::create::write_manifest(fs, dir, num, &empty).await?;
         // Before the marker that names it.
         fs.sync_dir(dir).await?;
         let marker = crate::rotate::move_marker(fs, dir, MARKER_MANIFEST, iter, &manifest).await?;
 
-        // 2. What it held. An older MANIFEST may have had the new one's name.
+        // 2. What it held.
         let (held, mut rest): (Vec<&String>, Vec<&String>) = names
             .iter()
-            .filter(|&n| *n != manifest)
+            .filter(|&n| *n != CURRENT)
             .partition(|n| files::is_database_file(n) && *n != LOCK);
         for name in held {
             fs.remove(&dir.join(name)).await?;

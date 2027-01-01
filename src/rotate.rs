@@ -88,22 +88,16 @@ impl<F: Fs> Db<F> {
         self.rotate_inner(&change).await
     }
 
-    /// The iteration a marker takes to supersede the current one.
-    ///
-    /// From a file's name, so it can be anything. Asked for before anything is
-    /// written, so that a store with no iteration left is refused first.
-    pub(crate) fn next_manifest_marker_iter(&self) -> Result<u64> {
+    /// The rotation proper, for a caller that already holds the permit.
+    pub(crate) async fn rotate_inner(&self, _change: &Change<'_>) -> Result<String> {
+        // From a file's name, so it can be anything, and refused before
+        // anything is written when no iteration is left to supersede it.
         let held = self.manifest_marker_iter();
-        held.checked_add(1).ok_or_else(|| {
+        let iter = held.checked_add(1).ok_or_else(|| {
             Error::Corrupt(format!(
                 "the manifest marker is at iteration {held}, which leaves none for the next"
             ))
-        })
-    }
-
-    /// The rotation proper, for a caller that already holds the permit.
-    pub(crate) async fn rotate_inner(&self, _change: &Change<'_>) -> Result<String> {
-        let iter = self.next_manifest_marker_iter()?;
+        })?;
 
         // The number is taken but not spent: nothing in memory moves until
         // the marker has. A crash before that leaves this MANIFEST an orphan,

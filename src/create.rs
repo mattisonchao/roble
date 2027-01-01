@@ -130,7 +130,7 @@ pub(crate) async fn create<F: Fs>(fs: &F, dir: &Path, names: &[String]) -> Resul
         last_seq_num: 0,
         version: std::rc::Rc::new(Version::new()),
     };
-    let manifest = write_manifest(fs, dir, &versions).await?;
+    let manifest = write_manifest(fs, dir, MANIFEST_NUM, &versions).await?;
 
     // Empty, and created rather than left for the open to find missing: see
     // the module's documentation.
@@ -153,15 +153,16 @@ pub(crate) async fn create<F: Fs>(fs: &F, dir: &Path, names: &[String]) -> Resul
     Ok(())
 }
 
-/// Writes `MANIFEST-000001`, describing `versions`, and returns its name. The
-/// name is not durable yet.
+/// Writes MANIFEST `num`, holding one edit that describes `versions`, and
+/// returns its name. The name is not durable yet.
 pub(crate) async fn write_manifest<F: Fs>(
     fs: &F,
     dir: &Path,
+    num: u64,
     versions: &VersionSet,
 ) -> Result<String> {
     let edit = crate::rotate::snapshot_edit(versions, versions.next_file_num);
-    let manifest = files::manifest_filename(MANIFEST_NUM);
+    let manifest = files::manifest_filename(num);
     let mut writer = RecordWriter::legacy();
     writer.write_record(&edit.encode())?;
     write_file(fs, &dir.join(&manifest), writer.as_bytes()).await?;
