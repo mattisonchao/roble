@@ -1246,8 +1246,12 @@ nothing the database consists of is written over. Then go the old files with the
 format marker, then the manifest marker, then the rest, `LOCK` last, with the
 directory synced between. A stop leaves the whole database, an empty one whose
 obsolete files an open sweeps, or no marker and a MANIFEST that nothing names,
-beside which a creation writes a new one. Open and create took each of these
-before, and Pebble does too, so neither accepts anything new.
+which a creation removes before it writes its own, so that it may stop between
+its markers and still be finished. Open and create took each of these before,
+and Pebble does too, so neither accepts anything new. The one exception is a
+disk with no room for that MANIFEST or its marker: removing a database is how
+room is made, so there the files go without them, as they did before, and a
+stop can leave a part of a database that no open takes.
 
 `disk_usage()` is Oxia's `DiskSpaceUsage`: the bytes of every file in the
 directory, which is the measurement `roble.disk.size` reports and the call that

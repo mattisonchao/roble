@@ -111,6 +111,8 @@ struct State {
     ops: u64,
     /// The operation number that should fail, if any.
     fail_at: Option<u64>,
+    /// Whether that failure is a disk with no room left ([`SimFs::fill_at`]).
+    full: bool,
     /// The operation number that should suspend once before it runs, if any.
     ///
     /// Nothing the simulated filesystem does blocks: every operation
@@ -175,10 +177,15 @@ impl State {
     fn step(&mut self, op: Op) -> Result<()> {
         self.ops += 1;
         if self.fail_at == Some(self.ops) {
-            return Err(Error::Io(io::Error::other(format!(
-                "simulated failure at operation {} ({op:?})",
-                self.ops
-            ))));
+            let kind = if self.full {
+                io::ErrorKind::StorageFull
+            } else {
+                io::ErrorKind::Other
+            };
+            return Err(Error::Io(io::Error::new(
+                kind,
+                format!("simulated failure at operation {} ({op:?})", self.ops),
+            )));
         }
         Ok(())
     }
@@ -235,6 +242,18 @@ impl SimFs {
     pub fn fail_at(&self, n: u64) {
         let mut state = self.state.borrow_mut();
         state.fail_at = Some(state.ops + n);
+        state.full = false;
+    }
+
+    /// Makes the `n`th operation from now fail as one does on a disk with no
+    /// room left ([`io::ErrorKind::StorageFull`]), counting from one.
+    ///
+    /// Whatever the operation is: a test picks the ones that need room.
+    /// [`Self::stop_failing`] ends it.
+    pub fn fill_at(&self, n: u64) {
+        let mut state = self.state.borrow_mut();
+        state.fail_at = Some(state.ops + n);
+        state.full = true;
     }
 
     /// Makes the operation `n` from now suspend once before it runs.
@@ -273,7 +292,9 @@ impl SimFs {
 
     /// Stops failing.
     pub fn stop_failing(&self) {
-        self.state.borrow_mut().fail_at = None;
+        let mut state = self.state.borrow_mut();
+        state.fail_at = None;
+        state.full = false;
     }
 
     /// Makes the `n`th operation from now hand back a buffer that is not the

@@ -72,7 +72,9 @@
 
 use std::path::Path;
 
-use roble_format::files::{self, FORMAT_VERSION_PIN, MARKER_FORMAT_VERSION, MARKER_MANIFEST};
+use roble_format::files::{
+    self, FORMAT_VERSION_PIN, FileType, MARKER_FORMAT_VERSION, MARKER_MANIFEST,
+};
 use roble_format::record::RecordWriter;
 
 use crate::buf::WriteBuf;
@@ -105,6 +107,29 @@ pub(crate) async fn create<F: Fs>(fs: &F, dir: &Path, names: &[String]) -> Resul
             "will not create a database in {}: it already holds {marker}",
             dir.display()
         )));
+    }
+
+    // A MANIFEST that no marker names, beside no marker at all, is what a
+    // destroy leaves when it stops once its own marker is gone
+    // (`crate::destroy`). It goes before anything is written here, and
+    // durably before either marker can be: were this creation to stop between
+    // its two markers with that file still there, the next open would find a
+    // database file no creation writes and refuse the directory for good
+    // ([`unfinished`]). Nothing is lost that was not about to be, since the
+    // sweep that ends a creating open removes such a file anyway. The
+    // creation's own MANIFEST is left to be written over, as it always was.
+    if !names.iter().any(|n| n.starts_with("marker.")) {
+        let own = files::manifest_filename(MANIFEST_NUM);
+        let mut removed = false;
+        for name in names.iter().filter(|n| **n != own) {
+            if files::parse_filename(name).is_some_and(|p| p.file_type == FileType::Manifest) {
+                fs.remove(&dir.join(name)).await?;
+                removed = true;
+            }
+        }
+        if removed {
+            fs.sync_dir(dir).await?;
+        }
     }
 
     // A version set with nothing in it, described by the edit a rotation

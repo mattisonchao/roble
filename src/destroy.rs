@@ -53,8 +53,8 @@
 //!    writes again for a database that holds nothing.
 //! 3. Once they are durably gone, the manifest marker. An older one that a
 //!    crash brought back would be current again. Without a marker there is no
-//!    database, and a creation writes one beside the MANIFEST that stays and
-//!    sweeps it.
+//!    database, and a creation removes the MANIFEST that stays before it
+//!    writes its own (`crate::create`), so that it can stop as well.
 //! 4. Once that is durable, the rest: that MANIFEST, the caller's own files
 //!    and `LOCK`.
 //!
@@ -65,6 +65,13 @@
 //! finds the whole database, as far as it was durable, or an empty one, and
 //! can destroy it again. Pebble reads each of them the same way. What an open
 //! refuses does not change.
+//!
+//! **Except on a full disk.** The MANIFEST and the marker need room, and a
+//! destroy is how room is made. One that failed for the lack of it could not
+//! be tried again either: the open before it writes a MANIFEST too. So when
+//! that first step finds no room, the files go as they did before there was
+//! one, and a stop among them leaves what it left then, a part of a database
+//! that no open takes.
 //!
 //! **The lock last.** `destroy` takes the store by value, so the directory's
 //! lock is held until the last file is gone and released on the way out. For
@@ -111,8 +118,12 @@ impl<F: Fs> Db<F> {
     /// One that fails, or that the process does not live to finish, leaves the
     /// whole database, as far as it was durable, or an empty one. [`open_with`](crate::open_with) takes
     /// either with [`create_if_missing`](crate::Options::create_if_missing),
-    /// and the store it gives can be destroyed again. It writes a small file
-    /// first, so it needs a disk that is not full.
+    /// and the store it gives can be destroyed again.
+    ///
+    /// That rests on a small file it writes first. On a disk with no room for
+    /// it, the files are removed without it, since removing them is how room
+    /// is made; a destroy that stops then can leave a part of the database,
+    /// which no open takes.
     ///
     /// The database's directory is left behind, empty: see the module's
     /// documentation for that and for the order of what follows. A
@@ -162,10 +173,24 @@ impl<F: Fs> Db<F> {
         if names.iter().any(|n| n == CURRENT) {
             fs.remove(&dir.join(CURRENT)).await?;
         }
-        let manifest = crate::create::write_manifest(fs, dir, num, &empty).await?;
-        // Before the marker that names it.
-        fs.sync_dir(dir).await?;
-        let marker = crate::rotate::move_marker(fs, dir, MARKER_MANIFEST, iter, &manifest).await?;
+        let written = async {
+            let manifest = crate::create::write_manifest(fs, dir, num, &empty).await?;
+            // Before the marker that names it.
+            fs.sync_dir(dir).await?;
+            let marker =
+                crate::rotate::move_marker(fs, dir, MARKER_MANIFEST, iter, &manifest).await?;
+            Ok::<_, Error>((manifest, marker))
+        };
+        let (manifest, marker) = match written.await {
+            Ok(written) => written,
+            // No room to say that it is empty, and removing it is how room is
+            // made.
+            Err(e) if out_of_space(&e) => {
+                self.remove_unemptied().await?;
+                return Ok(names);
+            }
+            Err(e) => return Err(e),
+        };
 
         // 2. What it held.
         let (held, mut rest): (Vec<&String>, Vec<&String>) = names
@@ -196,4 +221,36 @@ impl<F: Fs> Db<F> {
         fs.sync_dir(dir).await?;
         Ok(names)
     }
+
+    /// Removes every file with nothing written first, for a disk with no room
+    /// for the MANIFEST and the marker that empty the database.
+    ///
+    /// This is what every destroy did before it had that step, with the risk
+    /// it had: a stop in here leaves a part of the database, which no open
+    /// takes again. Failing instead would leave a database that cannot be
+    /// removed to make room, nor opened to try again.
+    async fn remove_unemptied(&self) -> Result<()> {
+        let (fs, dir) = (self.fs(), &self.store.dir);
+        // Listed again: the step that found no room took `CURRENT`, and may
+        // have left its MANIFEST or its marker.
+        let mut left: Vec<String> = fs
+            .list(dir)
+            .await?
+            .iter()
+            .filter(|e| !e.is_dir)
+            .map(|e| e.name.to_string_lossy().into_owned())
+            .collect();
+        left.sort_by_key(|n| n == LOCK);
+        for name in left {
+            fs.remove(&dir.join(name)).await?;
+        }
+        fs.sync_dir(dir).await
+    }
+}
+
+/// Whether `e` is a disk with no room left, or a user with no quota left on
+/// one.
+fn out_of_space(e: &Error) -> bool {
+    use std::io::ErrorKind::{QuotaExceeded, StorageFull};
+    matches!(e, Error::Io(e) if matches!(e.kind(), StorageFull | QuotaExceeded))
 }
