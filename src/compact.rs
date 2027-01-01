@@ -58,6 +58,14 @@
 //! its tables. No output spans a table that stays: the merge ends one there,
 //! whatever its size.
 //!
+//! **Small tables are written again as one, once.** Keys that only grow come
+//! out of each compaction out of L0 as one more small table, which no later
+//! one has a key for. Where enough of them lie side by side, the next
+//! compaction out of L0 reads them too and writes them as one
+//! ([`Db::touched`]), and so does a compaction that would move one more beside
+//! them (`Db::inputs_for`). How many are enough is the picker's business
+//! (`crate::pick::worth_joining`).
+//!
 //! **Where the output goes.** A table's bytes are written as the writer
 //! finishes each block, and the table the moment the merge has finished it
 //! rather than when the merge has finished: nothing accumulates, so
@@ -91,6 +99,7 @@ use crate::env::{Disk, Fs};
 use crate::error::{Error, Result};
 use crate::flush::Bounds;
 use crate::open::Db;
+use crate::pick::{OutOfL0, landing_beside, worth_joining};
 use crate::table::{Caching, OpenTable, TableIter, is_deletion};
 use crate::version::Table as TableMeta;
 
@@ -116,13 +125,28 @@ pub(crate) struct Plan<'a> {
     _claim: Claim<'a>,
 }
 
+/// What a compaction does with the tables it claimed ([`Db::touched`]).
+#[derive(Default)]
+struct Touched {
+    /// The tables it was asked for, and those of the output level they have
+    /// something for.
+    inputs: Vec<(u32, TableMeta)>,
+    /// Small tables of the output level that it reads as well, to write them
+    /// again as fewer.
+    joining: Vec<(u32, TableMeta)>,
+    /// The smallest user key of each table it leaves where it is, in key
+    /// order.
+    staying: Vec<Vec<u8>>,
+}
+
 impl<F: Fs> Db<F> {
     /// Compacts the named tables of `level` into `level + 1`.
     ///
     /// Every table of `level + 1` whose key range meets theirs joins them, or
     /// the result would overlap a table already there and Pebble leaves no
     /// overlap below L0. Out of L0, one they have neither a key nor a range
-    /// deletion for stays where it is, and no output spans it.
+    /// deletion for stays where it is, and no output spans it. Small tables of
+    /// `level + 1` may join them too, to be written as one table.
     ///
     /// Returns the output tables' file numbers, in key order. Empty when the
     /// merge dropped everything it read, which is what a level of nothing
@@ -228,7 +252,15 @@ impl<F: Fs> Db<F> {
 
         // From here on it is `inputs` alone: what the merge reads, and what
         // the edit takes out of the version.
-        let (inputs, staying) = self.touched(output_level, claimed).await?;
+        let Touched {
+            mut inputs,
+            joining,
+            staying,
+        } = self.touched(output_level, claimed).await?;
+        // Without the tables that join: the next compaction out of L0 does
+        // not read them again, so they say nothing of what keeping one costs.
+        let out_of_l0 = OutOfL0::of(&inputs);
+        inputs.extend(joining);
 
         // A table a merge would only write again is moved, not merged.
         if let Some(table) = self.movable(&inputs).await? {
@@ -265,7 +297,7 @@ impl<F: Fs> Db<F> {
         // after every write — but it does mean the files are on disk while
         // another change can be underway, which is what `writing` is for.
         let mut new_tables = Vec::new();
-        let mut written: Vec<(u64, u64, Vec<Tombstone>)> = Vec::new();
+        let mut written: Vec<(u64, Counts, Vec<Tombstone>)> = Vec::new();
         let mut writing = self.pending().writing();
         // The output the merge is part way through: its number, its file, and
         // how much of it is on disk. `None` until the first chunk of one
@@ -284,7 +316,7 @@ impl<F: Fs> Db<F> {
             async |chunk| {
                 let (bytes, last) = match chunk {
                     Chunk::More(bytes) => (bytes, None),
-                    Chunk::Last(bytes, bounds, entries) => (bytes, Some((bounds, entries))),
+                    Chunk::Last(bytes, bounds, counts) => (bytes, Some((bounds, counts))),
                 };
                 if open.is_none() {
                     let file_num = self.take_file_num(&mut writing).await?;
@@ -294,9 +326,9 @@ impl<F: Fs> Db<F> {
                     let (_, disk, at) = open.as_mut().expect("just opened above");
                     self.append_table(disk, at, bytes).await?
                 };
-                if let Some((mut bounds, entries)) = last {
+                if let Some((mut bounds, counts)) = last {
                     let (file_num, disk, size) = open.take().expect("open, and the last of it");
-                    written.push((file_num, entries, bounds.take_deletions()));
+                    written.push((file_num, counts, bounds.take_deletions()));
                     let mut new_table = bounds.into_new_table(output_level, file_num)?;
                     new_table.size = size;
                     self.store.metrics.compaction_tables[1].add(1);
@@ -343,10 +375,13 @@ impl<F: Fs> Db<F> {
         self.installed(&edit, &change).await?;
         if output_level == 1 {
             // What the picker weighs L1's tables by until the next one.
-            self.store.out_of_l0.set(crate::pick::OutOfL0::of(&inputs));
+            self.store.out_of_l0.set(out_of_l0);
         }
-        for (file_num, entries, deletions) in written {
-            self.saw_table_entries(file_num, entries);
+        for (file_num, counts, deletions) in written {
+            self.saw_table_entries(file_num, counts.entries);
+            if counts.deletions == 0 {
+                self.saw_table_without_deletions(file_num);
+            }
             self.saw_table_deletions(file_num, &deletions);
         }
         self.recount_records();
@@ -361,8 +396,8 @@ impl<F: Fs> Db<F> {
     /// merge would have no other key to put beside its own, and that holds
     /// no deletion, so the merge would have none to drop: a table keeps one
     /// version of a key, and only a deletion or what it hides is ever left
-    /// out. Its properties say whether it holds any, a point deletion or a
-    /// range's, and one that does not say is merged.
+    /// out. [`Db::holds_no_deletion`] says whether it holds any, a point
+    /// deletion or a range's, without opening a table the store wrote.
     ///
     /// A move is sound for any table that meets nothing below. Nothing in
     /// the version changes but the level it is in, where it overlaps no
@@ -381,7 +416,7 @@ impl<F: Fs> Db<F> {
         if *level == 0 {
             return Ok(None);
         }
-        let holds_none = self.open_table(table.file_num).await?.deletions == Some(0);
+        let holds_none = self.holds_no_deletion(table.file_num).await?;
         Ok(holds_none.then_some(table))
     }
 
@@ -391,8 +426,9 @@ impl<F: Fs> Db<F> {
     ///
     /// Nothing is read or written, so it counts in neither
     /// `roble.compaction.tables` nor `roble.compaction.io`, and no file
-    /// number is spent. The table's reader, and the blocks of it the cache
-    /// holds, go on serving it: they are the file's, whatever its level.
+    /// number is spent. The table's reader, if it has one, and the blocks of
+    /// it the cache holds go on serving it: they are the file's, whatever its
+    /// level.
     ///
     /// Returns the table's number, as a merge returns its outputs'.
     async fn move_down(&self, output_level: u32, table: &TableMeta) -> Result<Vec<u64>> {
@@ -421,24 +457,31 @@ impl<F: Fs> Db<F> {
         Ok(vec![table.file_num])
     }
 
-    /// Of the tables `claimed` for a compaction, the ones it reads, and the
-    /// smallest user key of each one it leaves where it is, in key order.
+    /// Of the tables `claimed` for a compaction, the ones it reads and the
+    /// ones it leaves where they are.
     ///
     /// Only a compaction out of L0 leaves any: a table of L1 stays if L0 has
     /// neither a key nor a range deletion in its range, and so nothing to
     /// merge into it.
     ///
+    /// Of those some are read all the same, to be written again as fewer
+    /// ([`worth_joining`]). They are looked for in each stretch of tables that
+    /// L0 has nothing for and nothing between, where one table in place of
+    /// several would have stayed as they did. Tables on two sides of a new key
+    /// are left apart: the next one there would take the whole of what they
+    /// had become. The first and the last table of a stretch stay, so that an
+    /// output ends at each and the new keys beside them get tables of their
+    /// own.
+    ///
     /// Decided as the compaction runs and not in [`Db::plan`]: the answer is
     /// in L0's blocks, and `plan` holds the permit, so a flush would wait
     /// behind these reads (§9). The claim is enough. It covers the tables
     /// that stay too, so none of them moves while the outputs go round it.
-    async fn touched(
-        &self,
-        output_level: u32,
-        claimed: &[(u32, TableMeta)],
-    ) -> Result<(Vec<(u32, TableMeta)>, Vec<Vec<u8>>)> {
+    async fn touched(&self, output_level: u32, claimed: &[(u32, TableMeta)]) -> Result<Touched> {
+        let mut touched = Touched::default();
         if output_level != 1 {
-            return Ok((claimed.to_vec(), Vec::new()));
+            touched.inputs = claimed.to_vec();
+            return Ok(touched);
         }
         let mut above = Vec::new();
         for (_, meta) in claimed.iter().filter(|(level, _)| *level == 0) {
@@ -449,23 +492,48 @@ impl<F: Fs> Db<F> {
             keys.first().await?;
             above.push(keys);
         }
-        let mut inputs = Vec::new();
-        let mut staying = Vec::new();
+        let mut stretches: Vec<Vec<&TableMeta>> = vec![Vec::new()];
         // L1's tables come in key order (`inputs_for`), which is the order
         // `touches` asks about them in and the merge takes `staying` in.
         for (level, meta) in claimed {
             let (low, high) = (meta.smallest_user_key()?, meta.largest_user_key()?);
+            let before = stretches.last().and_then(|stretch| stretch.last().copied());
             let mut is_input = *level == 0;
+            let mut apart = false;
             for keys in &mut above {
+                if let Some(before) = before {
+                    apart = apart || touches(keys, before.largest_user_key()?, low).await?;
+                }
                 is_input = is_input || touches(keys, low, high).await?;
             }
+            if is_input || apart {
+                stretches.push(Vec::new());
+            }
             if is_input {
-                inputs.push((*level, meta.clone()));
+                touched.inputs.push((*level, meta.clone()));
             } else {
-                staying.push(low.to_vec());
+                stretches.last_mut().expect("never empty").push(meta);
             }
         }
-        Ok((inputs, staying))
+        for stretch in stretches {
+            let mut joins = vec![false; stretch.len()];
+            if let [_, inner @ .., _] = stretch.as_slice() {
+                // One run of each. A stretch gains a table or so at each
+                // compaction, so that keeps up, and a store with many such
+                // tables does not have all of them open at once.
+                if let Some(run) = worth_joining(inner, self.target_file_size(1)).first() {
+                    joins[run.start + 1..run.end + 1].fill(true);
+                }
+            }
+            for (meta, joins) in stretch.into_iter().zip(joins) {
+                if joins {
+                    touched.joining.push((1, meta.clone()));
+                } else {
+                    touched.staying.push(meta.smallest_user_key()?.to_vec());
+                }
+            }
+        }
+        Ok(touched)
     }
 
     /// Drops the tables a range deletion above them hides entirely, without
@@ -555,6 +623,10 @@ impl<F: Fs> Db<F> {
     /// the output level between the two ends of what it takes, though out of
     /// L0 it may not read all of them ([`Db::touched`]).
     ///
+    /// A table that meets nothing there would be moved ([`Db::movable`]). If
+    /// with the small tables on either side of where it lands it is worth
+    /// writing as one, those are claimed too, and it is merged with them.
+    ///
     /// Returned together because both are read off the same borrow of the
     /// version, and both have to describe the same one: a compaction that
     /// took its inputs from one version and its "is anything below?" answer
@@ -621,6 +693,14 @@ impl<F: Fs> Db<F> {
             {
                 inputs.push((output_level, t.clone()));
             }
+        }
+
+        if level > 0
+            && let [(_, table)] = inputs.as_slice()
+        {
+            let there = versions.version.level(output_level);
+            let beside = landing_beside(table, there, self.target_file_size(1))?;
+            inputs.extend(beside.iter().map(|t| (output_level, t.clone())));
         }
 
         // What is below the output, for the deletion rule. The inputs at the
@@ -760,7 +840,16 @@ pub(crate) enum Chunk {
     /// More of the output being built, to append to it.
     More(Vec<u8>),
     /// The last of an output, with what the MANIFEST needs for it.
-    Last(Vec<u8>, Bounds, u64),
+    Last(Vec<u8>, Bounds, Counts),
+}
+
+/// What a finished output holds, for the store to learn once the output is
+/// its.
+pub(crate) struct Counts {
+    /// Its point entries.
+    entries: u64,
+    /// Its deletions, of single keys and of ranges together.
+    deletions: u64,
 }
 
 /// Merges every input into tables of up to `target_bytes`, dropping what may
@@ -931,9 +1020,9 @@ async fn merge<D: Disk>(
         open.end_at(stays, &written, compression, &mut write)
             .await?;
     }
-    if let Some((bytes, bounds, entries)) = open.finish(&written, None)? {
+    if let Some((bytes, bounds, counts)) = open.finish(&written, None)? {
         // Nothing left to hand the buffer on to: this was the last output.
-        let _ = write(Chunk::Last(bytes, bounds, entries)).await?;
+        let _ = write(Chunk::Last(bytes, bounds, counts)).await?;
     }
     Ok(())
 }
@@ -989,11 +1078,11 @@ impl Output {
         }
         let next = Output::new(Some(end.to_vec()), compression)?;
         let finished = std::mem::replace(self, next);
-        if let Some((bytes, bounds, entries)) = finished.finish(tombstones, Some(end))? {
+        if let Some((bytes, bounds, counts)) = finished.finish(tombstones, Some(end))? {
             // To the table that has just been started: the buffer the last
             // one's bytes went to the disk in is the one this one's want
             // (`TableWriter::reuse`).
-            let spent = write(Chunk::Last(bytes, bounds, entries)).await?;
+            let spent = write(Chunk::Last(bytes, bounds, counts)).await?;
             self.writer.reuse(spent);
         }
         Ok(())
@@ -1009,7 +1098,7 @@ impl Output {
         mut self,
         tombstones: &[Tombstone],
         end: Option<&[u8]>,
-    ) -> Result<Option<(Vec<u8>, Bounds, u64)>> {
+    ) -> Result<Option<(Vec<u8>, Bounds, Counts)>> {
         let mut wrote = self.points > 0;
         for t in tombstones {
             let Some(clipped) = clip(t, self.start.as_deref(), end) else {
@@ -1023,7 +1112,10 @@ impl Output {
         if !wrote {
             return Ok(None);
         }
-        let entries = self.points as u64;
+        let counts = Counts {
+            entries: self.points as u64,
+            deletions: self.writer.num_deletions(),
+        };
         // The whole table in one buffer, which is what `finish` gives a
         // caller that took nothing as it went. A flush streams instead
         // (`crate::flush`), and this could: the writer holds no finished
@@ -1031,7 +1123,7 @@ impl Output {
         // *to* — a merge has no file open, because it does not know which
         // table it is writing until it decides to end one, and giving it one
         // is the per-table sink a compaction needs first.
-        Ok(Some((self.writer.finish()?, self.bounds, entries)))
+        Ok(Some((self.writer.finish()?, self.bounds, counts)))
     }
 }
 
