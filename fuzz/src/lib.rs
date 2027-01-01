@@ -63,4 +63,7 @@ pub async fn install(fs: &SimFs, dir: &Path, files: &Files) {
         disk.close().await.expect("close");
     }
     fs.sync_dir(dir).await.expect("sync dir");
+    if let Some(parent) = dir.parent() {
+        fs.sync_dir(parent).await.expect("sync dir");
+    }
 }

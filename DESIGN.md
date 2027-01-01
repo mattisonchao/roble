@@ -1443,14 +1443,14 @@ key 1. The constant is not importable, so `harness/db-fixture`'s `db-created`
 fixture pins it: a database Pebble made and wrote one key to, whose table reads
 `seq=10..10`.
 
-What a creation does **not** do is make its own directory entry durable. The
-`mkdir_all` and the final `sync_dir` make the database's files durable within
-the directory, but nothing syncs the parent that names it, so a crash just
-after a creation can take the whole thing. `checkpoint` has the same gap and
-Pebble does not (`mkdirAllAndSyncParents`). It is left because the consequence
-is the one Oxia already handles — the shard comes back absent and is created
-again from the replication log — and closing it means syncing a directory roble
-was never handed.
+**The directory's own name is made durable as well.** Syncing a directory makes
+the names in it durable, and not its own: a power loss that takes that takes the
+whole database, however old it is, and Oxia's member then forgets a term it
+acknowledged. So the directory is created with its missing parents and each
+parent is synced, up to the closest one that was there already, included, as
+Pebble's `mkdirAllAndSyncParents` does. Every writable open does it, also of a
+directory that is there, because whoever made it may have died before the sync;
+`checkpoint` does it for its own. A read-only open syncs nothing, as Pebble's.
 
 As built, the replay stops at the first record of the **last** log that does
 not read, and the store carries on writing from there — first cutting the file

@@ -61,15 +61,12 @@
 //! about a log it does not hold at all. The next file number is 3, so the
 //! first flush numbers its table past the log rather than beside it.
 //!
-//! **The directory entry itself is not made durable.** `mkdir_all` and the
-//! `sync_dir` below make the database's *files* durable within the
-//! directory, but nothing syncs the parent that names the directory, so a
-//! crash just after a creation can take the whole thing. `crate::checkpoint`
-//! has the same gap and Pebble does not (`mkdirAllAndSyncParents`). It is
-//! left as it is because the consequence is the one Oxia already handles —
-//! the shard comes back absent and is created again from the replication log
-//! — and closing it properly means syncing a directory roble was not handed.
+//! **The directory's own name is made durable too** ([`make_dir`]), before
+//! anything is written in it. Syncing the directory makes the names in it
+//! durable, not its own, and a power loss that takes that takes the whole
+//! database, however old it is and whatever it synced since.
 
+use std::io;
 use std::path::Path;
 
 use roble_format::files::{self, FORMAT_VERSION_PIN, MARKER_FORMAT_VERSION, MARKER_MANIFEST};
@@ -86,6 +83,42 @@ use crate::version::{BYTEWISE_COMPARER, Version, VersionSet};
 /// MANIFEST takes file number one, the first log takes two.
 const MANIFEST_NUM: u64 = 1;
 const LOG_NUM: u64 = 2;
+
+/// Creates `dir` with its missing parents, and makes their names durable, as
+/// Pebble's `mkdirAllAndSyncParents` does.
+///
+/// Its parent is synced even when `dir` is there already, because whoever made
+/// it may have died before syncing that.
+pub(crate) async fn make_dir<F: Fs>(fs: &F, dir: &Path) -> Result<()> {
+    // Up to the closest directory that is there already, included.
+    let mut parents = Vec::new();
+    let mut at = dir;
+    while let Some(parent) = at.parent() {
+        let there = match fs.list(at).await {
+            Ok(_) => true,
+            Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e),
+        };
+        if there && !parents.is_empty() {
+            break;
+        }
+        // The parent of a bare name is "", which no file system opens.
+        at = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        parents.push(at);
+        if there {
+            break;
+        }
+    }
+    fs.mkdir_all(dir).await?;
+    for parent in parents {
+        fs.sync_dir(parent).await?;
+    }
+    Ok(())
+}
 
 /// Writes an empty database into `dir`, whose listing is `names`.
 ///

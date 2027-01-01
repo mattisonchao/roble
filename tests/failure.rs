@@ -75,6 +75,7 @@ async fn load(name: &str) -> (SimEnv, PathBuf) {
         disk.close().await.expect("close");
     }
     fs.sync_dir(&dir).await.expect("sync dir");
+    fs.sync_dir(Path::new("/")).await.expect("sync dir");
     (env, dir)
 }
 

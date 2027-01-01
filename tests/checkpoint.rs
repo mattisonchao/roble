@@ -98,6 +98,22 @@ async fn write_keys<F: Fs>(db: &roble::Db<F>, prefix: &str, keys: usize, sync: b
 }
 
 #[compio::test]
+async fn a_power_loss_does_not_take_the_directory_of_a_checkpoint() {
+    let (env, dir) = load("db-reads").await;
+    let db = roble::open(&env, &dir).await.expect("open");
+    let model = contents(&db).await;
+    let checkpoint = Path::new("/backups/today/shard-1");
+    db.checkpoint(checkpoint).await.expect("checkpoint");
+    drop(db);
+    env.sim().crash();
+
+    let db = roble::open(&env, checkpoint)
+        .await
+        .expect("open the checkpoint after the crash");
+    assert_eq!(contents(&db).await, model);
+}
+
+#[compio::test]
 async fn a_checkpoint_opens_as_the_store_it_was_taken_of() {
     let (env, dir) = load("db-reads").await;
     let db = roble::open_with(
@@ -390,6 +406,8 @@ async fn a_half_written_checkpoint_never_reads_as_a_database() {
         env.sim().stop_failing();
         drop(db);
 
+        // The first failures come before the directory is there to list.
+        env.sim().mkdir_all(at).await.expect("mkdir");
         let names = listing(env.sim(), at).await;
         let manifest = names.iter().any(|n| n.starts_with("marker.manifest."));
         let format = names

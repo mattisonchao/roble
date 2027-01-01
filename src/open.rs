@@ -357,7 +357,7 @@ async fn open_dir<E: Env>(
     // was not asked to create anything is left to fail on the lock, which is
     // what a mistyped path should do.
     if create_if_missing {
-        fs.mkdir_all(dir).await?;
+        crate::create::make_dir(&fs, dir).await?;
     }
 
     // 1. The lock comes first, so nothing below races a second owner. A
@@ -367,6 +367,11 @@ async fn open_dir<E: Env>(
     } else {
         Some(fs.lock(&dir.join("LOCK")).await?)
     };
+    // The lock says that the directory is there, and not that its name is
+    // durable. A reader leaves that to the owner, as Pebble's does.
+    if !read_only && !create_if_missing {
+        crate::create::make_dir(&fs, dir).await?;
+    }
 
     // 2. One listing, and every question answered from it.
     let entries = fs.list(dir).await?;

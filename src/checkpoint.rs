@@ -76,7 +76,7 @@ impl<F: Fs> Db<F> {
         self.flush().await?;
         let _change = self.changes().begin().await;
 
-        self.fs().mkdir_all(dir).await?;
+        crate::create::make_dir(self.fs(), dir).await?;
 
         let (tables, edit, manifest_num) = {
             let versions = self.version_set();
