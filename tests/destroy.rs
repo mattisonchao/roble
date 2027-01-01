@@ -249,6 +249,7 @@ async fn holding(files: &BTreeMap<String, Vec<u8>>, dir: &Path) -> SimEnv {
         disk.close().await.expect("close");
     }
     fs.sync_dir(dir).await.expect("sync dir");
+    fs.sync_dir(Path::new("/")).await.expect("sync dir");
     env
 }
 

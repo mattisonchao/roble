@@ -61,15 +61,12 @@
 //! about a log it does not hold at all. The next file number is 3, so the
 //! first flush numbers its table past the log rather than beside it.
 //!
-//! **The directory entry itself is not made durable.** `mkdir_all` and the
-//! `sync_dir` below make the database's *files* durable within the
-//! directory, but nothing syncs the parent that names the directory, so a
-//! crash just after a creation can take the whole thing. `crate::checkpoint`
-//! has the same gap and Pebble does not (`mkdirAllAndSyncParents`). It is
-//! left as it is because the consequence is the one Oxia already handles —
-//! the shard comes back absent and is created again from the replication log
-//! — and closing it properly means syncing a directory roble was not handed.
+//! **The directory's own name is made durable too** ([`make_dir`]), before
+//! anything is written in it. Syncing the directory makes the names in it
+//! durable, not its own, and a power loss that takes that takes the whole
+//! database, however old it is and whatever it synced since.
 
+use std::io;
 use std::path::Path;
 
 use roble_format::files::{
@@ -88,6 +85,51 @@ use crate::version::{BYTEWISE_COMPARER, Version, VersionSet};
 /// MANIFEST takes file number one, the first log takes two.
 const MANIFEST_NUM: u64 = 1;
 const LOG_NUM: u64 = 2;
+
+/// Creates `dir` with its missing parents, and makes their names durable, as
+/// Pebble's `mkdirAllAndSyncParents` does.
+///
+/// The name of the closest directory that is there already is synced as well,
+/// `dir`'s own when it is the one, because whoever made it may have died
+/// before syncing that.
+///
+/// Unlike Pebble's, it makes one level at a time, and makes its name durable
+/// before it makes the next. A call that stops then leaves at most one name
+/// that is not durable, that of the deepest directory, which is the one the
+/// next call syncs first. Made all at once, a stop would leave the levels
+/// above it for no later call to sync.
+pub(crate) async fn make_dir<F: Fs>(fs: &F, dir: &Path) -> Result<()> {
+    // The levels to make, the deepest first, each with the directory that
+    // holds its name: up to the closest one that is there already.
+    let mut missing = Vec::new();
+    let mut at = dir;
+    // "." is where a relative path starts: it is there, and no path names it.
+    while at != Path::new(".")
+        && let Some(parent) = at.parent()
+    {
+        // The parent of a bare name is "", which no file system opens.
+        let parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        match fs.list(at).await {
+            Ok(_) => {
+                fs.sync_dir(parent).await?;
+                break;
+            }
+            Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        missing.push((at, parent));
+        at = parent;
+    }
+    for (level, parent) in missing.into_iter().rev() {
+        fs.mkdir_all(level).await?;
+        fs.sync_dir(parent).await?;
+    }
+    Ok(())
+}
 
 /// Writes an empty database into `dir`, whose listing is `names`.
 ///

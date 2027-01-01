@@ -602,6 +602,77 @@ async fn a_created_database_survives_a_crash() {
     );
 }
 
+/// A sync of the directory makes the names in it durable, and not its own. The
+/// name of each directory that had to be made has to be too, and of one that
+/// was there already, whose maker may have died before its sync.
+#[compio::test]
+async fn a_power_loss_does_not_take_the_directory_of_a_database() {
+    for dir in ["/db", "/data/default/shard-1", "db", "data/shard-1"] {
+        let dir = Path::new(dir);
+        for there_already in [false, true] {
+            let when = format!("{}, there already: {there_already}", dir.display());
+            let env = SimEnv::new();
+            if there_already {
+                env.sim().mkdir_all(dir).await.expect("mkdir");
+                // All but the last name are durable.
+                for up in dir.ancestors().skip(2) {
+                    let up = if up == Path::new("") {
+                        Path::new(".")
+                    } else {
+                        up
+                    };
+                    env.sim().sync_dir(up).await.expect("sync dir");
+                }
+            }
+            let db = roble::open_with(&env, dir, creating())
+                .await
+                .unwrap_or_else(|e| panic!("{when}: {e}"));
+            db.put(b"key", b"value").await.expect("put");
+            drop(db);
+            env.sim().crash();
+
+            let db = roble::open(&env, dir)
+                .await
+                .unwrap_or_else(|e| panic!("{when}, after the crash: {e}"));
+            let found = db.get(b"key", Comparison::Equal).await.expect("get");
+            assert!(found.is_some(), "{when}: the write is gone");
+        }
+    }
+}
+
+/// The open that makes the directory may stop before every name is durable,
+/// and the open after it finds a directory that is there. Wherever the first
+/// stopped, what the second acknowledges has to outlive a power loss.
+#[compio::test]
+async fn a_power_loss_does_not_take_a_directory_whose_making_stopped() {
+    for dir in ["/db", "/data/default/shard-1", "db", "data/shard-1"] {
+        let dir = Path::new(dir);
+        for n in 1.. {
+            assert!(n < 500, "{}: the open never ends", dir.display());
+            let when = format!("{}, stopped at operation {n}", dir.display());
+            let env = SimEnv::new();
+            env.sim().fail_at(n);
+            let stopped = roble::open_with(&env, dir, creating()).await.is_err();
+            env.sim().stop_failing();
+            if !stopped {
+                break;
+            }
+            let db = roble::open_with(&env, dir, creating())
+                .await
+                .unwrap_or_else(|e| panic!("{when}: {e}"));
+            db.put(b"key", b"value").await.expect("put");
+            drop(db);
+            env.sim().crash();
+
+            let db = roble::open(&env, dir)
+                .await
+                .unwrap_or_else(|e| panic!("{when}, after the crash: {e}"));
+            let found = db.get(b"key", Comparison::Equal).await.expect("get");
+            assert!(found.is_some(), "{when}: the write is gone");
+        }
+    }
+}
+
 #[compio::test]
 async fn a_half_written_creation_never_reads_as_a_database() {
     // The same claim `tests/checkpoint.rs` makes about a checkpoint, and the
@@ -628,6 +699,8 @@ async fn a_half_written_creation_never_reads_as_a_database() {
         let _ = roble::open_with(&env, &dir, creating()).await;
         env.sim().stop_failing();
 
+        // The first failures come before the directory is there to list.
+        env.sim().mkdir_all(&dir).await.expect("mkdir");
         let names = listing(env.sim(), &dir).await;
         let manifest = names.iter().any(|n| n.starts_with("marker.manifest."));
         let format = names

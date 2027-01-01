@@ -577,6 +577,21 @@ async fn the_zero_format_version_pebble_never_persists_is_refused() {
     }
 }
 
+/// Whoever put the database there, here a copy, may not have synced the
+/// directory that holds its own.
+#[compio::test]
+async fn a_power_loss_does_not_take_the_directory_of_a_database_that_was_opened() {
+    let (env, dir) = Synth::default().build().await;
+    env.sim().sync_dir(&dir).await.expect("sync dir");
+    let db = roble::open(&env, &dir).await.expect("open");
+    db.put(b"key", b"written").await.expect("put");
+    drop(db);
+    env.sim().crash();
+
+    let db = roble::open(&env, &dir).await.expect("open after the crash");
+    assert_eq!(keys(&db).await, [b"key".to_vec()]);
+}
+
 #[compio::test]
 async fn the_highest_marker_iteration_wins() {
     // A crash during rotation leaves the old marker behind. The newer one is

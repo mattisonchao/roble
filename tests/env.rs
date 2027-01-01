@@ -610,6 +610,7 @@ async fn a_crash_loses_what_was_never_synced() {
     let fs = SimFs::new();
     let dir = PathBuf::from("/db");
     fs.mkdir_all(&dir).await.expect("mkdir");
+    fs.sync_dir(Path::new("/")).await.expect("sync dir");
 
     // Synced contents and a synced name: survives.
     let kept = dir.join("kept.sst");
@@ -637,7 +638,18 @@ async fn a_crash_loses_what_was_never_synced() {
     result.expect("write");
     disk2.sync(()).await.expect("sync");
 
+    // All of it synced but the name of its directory: that takes the file too.
+    let lost = PathBuf::from("/lost");
+    fs.mkdir_all(&lost).await.expect("mkdir");
+    write_file(&fs, &lost.join("synced.sst"), b"durable").await;
+    fs.sync_dir(&lost).await.expect("sync dir");
+
     fs.crash();
+
+    assert!(
+        fs.durable(&lost.join("synced.sst")).is_none() && fs.list(&lost).await.is_err(),
+        "a directory whose name was never synced should be gone"
+    );
 
     assert_eq!(
         fs.durable(&uncut).as_deref(),
@@ -664,6 +676,7 @@ async fn a_crash_brings_back_a_name_removed_since_its_directory_was_synced() {
     let fs = SimFs::new();
     let dir = PathBuf::from("/db");
     fs.mkdir_all(&dir).await.expect("mkdir");
+    fs.sync_dir(Path::new("/")).await.expect("sync dir");
     let gone = dir.join("gone.sst");
     let back = dir.join("back.sst");
     let renamed = dir.join("marker.new");
@@ -716,6 +729,7 @@ async fn a_crash_keeps_what_a_data_sync_covered() {
     let fs = SimFs::new();
     let dir = PathBuf::from("/db");
     fs.mkdir_all(&dir).await.expect("mkdir");
+    fs.sync_dir(Path::new("/")).await.expect("sync dir");
     // Created, synced and named before anything is written to it, so that
     // what the crash keeps of its bytes is down to the data syncs alone.
     let path = dir.join("000001.log");

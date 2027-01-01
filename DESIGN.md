@@ -1460,14 +1460,23 @@ key 1. The constant is not importable, so `harness/db-fixture`'s `db-created`
 fixture pins it: a database Pebble made and wrote one key to, whose table reads
 `seq=10..10`.
 
-What a creation does **not** do is make its own directory entry durable. The
-`mkdir_all` and the final `sync_dir` make the database's files durable within
-the directory, but nothing syncs the parent that names it, so a crash just
-after a creation can take the whole thing. `checkpoint` has the same gap and
-Pebble does not (`mkdirAllAndSyncParents`). It is left because the consequence
-is the one Oxia already handles — the shard comes back absent and is created
-again from the replication log — and closing it means syncing a directory roble
-was never handed.
+**The directory's own name is made durable as well.** Syncing a directory makes
+the names in it durable, and not its own: a power loss that takes that takes the
+whole database, however old it is, and Oxia's member then forgets a term it
+acknowledged. So the directory is created with its missing parents and each
+parent is synced, up to the closest one that was there already, included, as
+Pebble's `mkdirAllAndSyncParents` does. Every writable open does it, also of a
+directory that is there, because whoever made it may have died before the sync;
+`checkpoint` does it for its own. A read-only open syncs nothing, as Pebble's.
+
+Unlike Pebble's, one level is made at a time and its name is synced before the
+next is made, and the name of the closest directory that was there already is
+synced first, so its parent has to be one that can be synced too. Made all at
+once, a creation that stops before its last sync leaves directories whose names
+are not durable, and the open after it finds the database's directory there and
+syncs its parent alone: the levels above stay as they are for good. Made one at
+a time, a stop leaves at most one such name, that of the deepest directory,
+which is the one the next open syncs.
 
 As built, the replay stops at the first record of the **last** log that does
 not read, and the store carries on writing from there — first cutting the file

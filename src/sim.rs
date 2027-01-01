@@ -102,6 +102,8 @@ struct State {
     /// Files whose durable names were removed, or renamed away, since their
     /// directory was last synced: what a crash brings back.
     removed: BTreeMap<PathBuf, SimFile>,
+    /// The directories made, and whether a sync of the parent has made the name
+    /// durable. One that only the files in it tell of was always there.
     dirs: BTreeMap<PathBuf, bool>,
     locked: BTreeMap<PathBuf, bool>,
     /// Operations counted so far, which a scenario uses to decide where to
@@ -157,6 +159,22 @@ impl State {
         if file.name_durable {
             self.removed.entry(path.to_path_buf()).or_insert(file);
         }
+    }
+
+    /// Fails unless `dir` is there, as a file system does.
+    fn find_dir(&self, dir: &Path) -> Result<()> {
+        let empty = dir.as_os_str().is_empty();
+        if dir == Path::new("/")
+            || dir == Path::new(".")
+            || self.dirs.contains_key(dir)
+            || (!empty && self.files.keys().any(|path| path.starts_with(dir)))
+        {
+            return Ok(());
+        }
+        Err(Error::Io(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("{}", dir.display()),
+        )))
     }
 
     /// Counts an operation and says whether it should fail.
@@ -331,7 +349,8 @@ impl SimFs {
     /// and names that no [`Fs::sync_dir`] covered disappear — including,
     /// deliberately, files whose contents were synced but whose name was
     /// not. Durable names removed or renamed away since their directory was
-    /// last synced come back, with the bytes a sync made durable.
+    /// last synced come back, with the bytes a sync made durable. A directory
+    /// whose own name is not durable goes with all that is in it.
     pub fn crash(&self) {
         let mut state = self.state.borrow_mut();
         state.files.retain(|_, f| f.name_durable);
@@ -339,6 +358,11 @@ impl SimFs {
         state.files.extend(removed);
         for f in state.files.values_mut() {
             f.live = f.durable.clone();
+        }
+        let State { files, dirs, .. } = &mut *state;
+        for (lost, _) in dirs.clone().iter().filter(|(_, durable)| !**durable) {
+            files.retain(|path, _| !path.starts_with(lost));
+            dirs.retain(|path, _| !path.starts_with(lost));
         }
         state.locked.clear();
     }
@@ -459,6 +483,7 @@ impl Fs for SimFs {
         self.pause_if_next().await;
         let mut state = self.state.borrow_mut();
         state.step(Op::List)?;
+        state.find_dir(dir)?;
         let mut out = Vec::new();
         for (path, file) in &state.files {
             if SimFs::parent_of(path) == dir {
@@ -477,7 +502,11 @@ impl Fs for SimFs {
         self.pause_if_next().await;
         let mut state = self.state.borrow_mut();
         state.step(Op::Mkdir)?;
-        state.dirs.insert(dir.to_path_buf(), true);
+        for dir in dir.ancestors().filter(|dir| !dir.as_os_str().is_empty()) {
+            if state.find_dir(dir).is_err() {
+                state.dirs.insert(dir.to_path_buf(), false);
+            }
+        }
         Ok(())
     }
 
@@ -485,10 +514,21 @@ impl Fs for SimFs {
         self.pause_if_next().await;
         let mut state = self.state.borrow_mut();
         state.step(Op::SyncDir)?;
-        let dir = dir.to_path_buf();
+        state.find_dir(dir)?;
+        // What `parent_of` gives for a bare name.
+        let dir = if dir == Path::new(".") {
+            PathBuf::new()
+        } else {
+            dir.to_path_buf()
+        };
         for (path, file) in state.files.iter_mut() {
             if SimFs::parent_of(path) == dir {
                 file.name_durable = true;
+            }
+        }
+        for (path, durable) in state.dirs.iter_mut() {
+            if SimFs::parent_of(path) == dir {
+                *durable = true;
             }
         }
         state
