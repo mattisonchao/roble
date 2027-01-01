@@ -640,6 +640,39 @@ async fn a_power_loss_does_not_take_the_directory_of_a_database() {
     }
 }
 
+/// The open that makes the directory may stop before every name is durable,
+/// and the open after it finds a directory that is there. Wherever the first
+/// stopped, what the second acknowledges has to outlive a power loss.
+#[compio::test]
+async fn a_power_loss_does_not_take_a_directory_whose_making_stopped() {
+    for dir in ["/db", "/data/default/shard-1", "db", "data/shard-1"] {
+        let dir = Path::new(dir);
+        for n in 1.. {
+            assert!(n < 500, "{}: the open never ends", dir.display());
+            let when = format!("{}, stopped at operation {n}", dir.display());
+            let env = SimEnv::new();
+            env.sim().fail_at(n);
+            let stopped = roble::open_with(&env, dir, creating()).await.is_err();
+            env.sim().stop_failing();
+            if !stopped {
+                break;
+            }
+            let db = roble::open_with(&env, dir, creating())
+                .await
+                .unwrap_or_else(|e| panic!("{when}: {e}"));
+            db.put(b"key", b"value").await.expect("put");
+            drop(db);
+            env.sim().crash();
+
+            let db = roble::open(&env, dir)
+                .await
+                .unwrap_or_else(|e| panic!("{when}, after the crash: {e}"));
+            let found = db.get(b"key", Comparison::Equal).await.expect("get");
+            assert!(found.is_some(), "{when}: the write is gone");
+        }
+    }
+}
+
 #[compio::test]
 async fn a_half_written_creation_never_reads_as_a_database() {
     // The same claim `tests/checkpoint.rs` makes about a checkpoint, and the

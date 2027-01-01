@@ -1469,6 +1469,15 @@ Pebble's `mkdirAllAndSyncParents` does. Every writable open does it, also of a
 directory that is there, because whoever made it may have died before the sync;
 `checkpoint` does it for its own. A read-only open syncs nothing, as Pebble's.
 
+Unlike Pebble's, one level is made at a time and its name is synced before the
+next is made, and the name of the closest directory that was there already is
+synced first, so its parent has to be one that can be synced too. Made all at
+once, a creation that stops before its last sync leaves directories whose names
+are not durable, and the open after it finds the database's directory there and
+syncs its parent alone: the levels above stay as they are for good. Made one at
+a time, a stop leaves at most one such name, that of the deepest directory,
+which is the one the next open syncs.
+
 As built, the replay stops at the first record of the **last** log that does
 not read, and the store carries on writing from there — first cutting the file
 to that point, which drops what was half-written and was never acknowledged. A
