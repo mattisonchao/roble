@@ -19,10 +19,13 @@
 //! replay, no reader still holding bytes the filesystem could reclaim, and no
 //! table written by a flush nobody asked for.
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::task::{Context, Waker};
 
 use roble::sim::{SimEnv, SimFs};
-use roble::{Caches, Disk, Fs, Options, WriteBuf};
+use roble::{Caches, Comparison, Db, Disk, Fs, Options, Wal, WriteBuf};
 use roble::{DEFAULT_BLOCK_BYTES, DEFAULT_OPEN_TABLES};
 use roble_format::batch::Batch;
 
@@ -221,4 +224,454 @@ async fn a_destroyed_database_stays_gone_after_a_crash() {
     roble::open(&env, &dir)
         .await
         .expect_err("a destroyed directory is not a database, after a crash either");
+}
+
+/// Every file of `fs` under `dir`, with the bytes a crash leaves it.
+async fn durable(fs: &SimFs, dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    let mut files = BTreeMap::new();
+    for name in listing(fs, dir).await {
+        let bytes = fs.durable(&dir.join(&name)).expect("a file that is listed");
+        files.insert(name, bytes);
+    }
+    files
+}
+
+/// A filesystem holding `files`, all of them durable.
+async fn holding(files: &BTreeMap<String, Vec<u8>>, dir: &Path) -> SimEnv {
+    let env = SimEnv::new();
+    let fs = env.sim();
+    fs.mkdir_all(dir).await.expect("mkdir");
+    for (name, bytes) in files {
+        let disk = fs.create(&dir.join(name)).await.expect("create");
+        let (result, _) = disk.write(WriteBuf::new(bytes.clone()), 0, ()).await;
+        result.expect("write");
+        disk.sync(()).await.expect("sync");
+        disk.close().await.expect("close");
+    }
+    fs.sync_dir(dir).await.expect("sync dir");
+    env
+}
+
+/// The file Oxia keeps of its own beside a database.
+const THEIRS: &str = "oxia-key-encoding-format";
+
+/// More operations than any destroy here has.
+const MANY: u64 = 60;
+
+/// The store a destroy is called on.
+#[derive(Clone, Copy, Debug)]
+struct Case {
+    wal: Wal,
+    /// Whether its first key was flushed to a table.
+    flushed: bool,
+    since: Since,
+}
+
+/// What the store did since its database was created.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Since {
+    /// Nothing: its MANIFEST is the one the creation wrote.
+    Created,
+    /// It was opened again, which moves it to another.
+    Reopened,
+    /// It was opened again with a `CURRENT` file there.
+    ReopenedBesideCurrent,
+    /// A rotation failed with its marker in place, perhaps not durably. The
+    /// store goes on counting from before it.
+    RotationFailed,
+}
+
+fn cases() -> Vec<Case> {
+    let mut cases = Vec::new();
+    for wal in [Wal::Synced, Wal::Off] {
+        for flushed in [true, false] {
+            for since in [
+                Since::Created,
+                Since::Reopened,
+                Since::ReopenedBesideCurrent,
+                Since::RotationFailed,
+            ] {
+                cases.push(Case {
+                    wal,
+                    flushed,
+                    since,
+                });
+            }
+        }
+    }
+    cases
+}
+
+impl Case {
+    /// Without background tasks: a destroy waits for them to end, and the one
+    /// poll that [`Case::stopped`] gives it would stop there, before any
+    /// operation.
+    fn options(self) -> Options<SimFs> {
+        Options::new()
+            .create_if_missing(true)
+            .background_tasks(false)
+            .wal(self.wal)
+    }
+
+    async fn open(self, env: &SimEnv, dir: &Path) -> roble::Result<Db<SimFs>> {
+        roble::open_with(env, dir, self.options()).await
+    }
+
+    /// The keys of the database that were made durable.
+    fn keys(self) -> &'static [&'static [u8]] {
+        match (self.wal, self.flushed) {
+            (Wal::Off, false) => &[],
+            (Wal::Off, true) => &[b"first"],
+            _ => &[b"first", b"second"],
+        }
+    }
+
+    async fn store(self, env: &SimEnv, dir: &Path) -> Db<SimFs> {
+        let fs: &SimFs = env.sim();
+        let mut db = self.open(env, dir).await.expect("create");
+        db.put(b"first", b"v").await.expect("put");
+        if self.flushed {
+            db.flush().await.expect("flush");
+        }
+        db.put(b"second", b"v").await.expect("put");
+        fs.create(&dir.join(THEIRS)).await.expect("create");
+        if self.since == Since::ReopenedBesideCurrent {
+            fs.create(&dir.join("CURRENT")).await.expect("create");
+        }
+        fs.sync_dir(dir).await.expect("sync dir");
+        match self.since {
+            Since::Created => {}
+            Since::Reopened | Since::ReopenedBesideCurrent => {
+                drop(db);
+                db = self.open(env, dir).await.expect("open");
+            }
+            Since::RotationFailed => {
+                let before = fs.ops();
+                db.rotate_manifest().await.expect("rotate");
+                // The last is the sync of the directory, after the marker.
+                fs.fail_at(fs.ops() - before);
+                db.rotate_manifest().await.expect_err("the sync failed");
+                fs.stop_failing();
+                let names = listing(fs, dir).await;
+                assert!(
+                    names.contains(&format!(
+                        "marker.manifest.000003.MANIFEST-{:06}",
+                        db.versions().next_file_num
+                    )),
+                    "the failed rotation left no marker: {names:?}"
+                );
+            }
+        }
+        db
+    }
+
+    /// Runs a destroy that stops at operation `n`, and says whether there was
+    /// one.
+    async fn stopped(self, env: &SimEnv, dir: &Path, stop: Stop, n: u64) -> bool {
+        let db = self.store(env, dir).await;
+        let fs = env.sim();
+        match stop {
+            Stop::Failure => {
+                fs.fail_at(n);
+                let stopped = db.destroy().await.is_err();
+                fs.stop_failing();
+                stopped
+            }
+            Stop::Kill => {
+                let before = fs.ops();
+                fs.pause_at(n);
+                let mut destroy = std::pin::pin!(db.destroy());
+                let mut cx = Context::from_waker(Waker::noop());
+                let stopped = destroy.as_mut().poll(&mut cx).is_pending();
+                if stopped {
+                    assert_eq!(fs.ops(), before + n - 1, "stopped elsewhere");
+                }
+                stopped
+            }
+        }
+    }
+
+    /// What is left opens as the whole database or an empty one, takes a write
+    /// that the next open finds, and can be destroyed. Says whether the
+    /// database's keys were there.
+    async fn finishes(self, env: &SimEnv, dir: &Path, when: &str) -> bool {
+        let fs = env.sim();
+        let theirs = listing(fs, dir).await.iter().any(|n| n == THEIRS);
+        let db = self
+            .open(env, dir)
+            .await
+            .unwrap_or_else(|e| panic!("{when}: {e}"));
+        let mut found = Vec::new();
+        for key in [&b"first"[..], b"second"] {
+            if db.get(key, Comparison::Equal).await.expect("get").is_some() {
+                found.push(key);
+            }
+        }
+        assert!(
+            found.is_empty() || found == self.keys(),
+            "{when}: a part of the database is left: {found:?}"
+        );
+        db.put(b"new", b"v").await.expect("put");
+        if self.wal == Wal::Off {
+            db.flush().await.expect("flush");
+        }
+        drop(db);
+        assert_eq!(
+            listing(fs, dir).await.iter().any(|n| n == THEIRS),
+            theirs,
+            "{when}: the open took the caller's file"
+        );
+
+        let db = self
+            .open(env, dir)
+            .await
+            .unwrap_or_else(|e| panic!("{when}, opened again: {e}"));
+        for key in [&b"first"[..], b"second", b"new"] {
+            let there = db.get(key, Comparison::Equal).await.expect("get").is_some();
+            let expected = key == b"new" || found.contains(&key);
+            assert_eq!(there, expected, "{when}: {}", key.escape_ascii());
+        }
+        db.destroy()
+            .await
+            .unwrap_or_else(|e| panic!("{when}, destroyed again: {e}"));
+        assert!(listing(fs, dir).await.is_empty(), "{when}");
+        !found.is_empty()
+    }
+}
+
+/// How a destroy stops short of an operation.
+#[derive(Clone, Copy, Debug)]
+enum Stop {
+    /// The operation fails.
+    Failure,
+    /// The process dies.
+    Kill,
+}
+
+#[compio::test]
+async fn a_destroy_that_stopped_is_finished_by_the_next() {
+    let dir = PathBuf::from("/db");
+    for case in cases() {
+        for stop in [Stop::Failure, Stop::Kill] {
+            let (mut whole, mut empty) = (0, 0);
+            for n in 1.. {
+                assert!(n < MANY, "{case:?}: the destroy never gets to its end");
+                let env = SimEnv::new();
+                if !case.stopped(&env, &dir, stop, n).await {
+                    break;
+                }
+                let when = format!("{case:?}, {stop:?} at operation {n}");
+                match case.finishes(&env, &dir, &when).await {
+                    true => whole += 1,
+                    false => empty += 1,
+                }
+            }
+            assert!(empty > 0, "{case:?}, {stop:?}: never empty");
+            assert_eq!(whole > 0, !case.keys().is_empty(), "{case:?}, {stop:?}");
+        }
+    }
+}
+
+/// A crash keeps any part of what was not synced, not all of it or none: each
+/// name made or removed since the directory's last sync may be there or not.
+#[compio::test]
+async fn a_destroy_that_a_crash_stopped_is_finished_by_the_next() {
+    let dir = PathBuf::from("/db");
+    for case in cases() {
+        let mut tried = BTreeSet::new();
+        let (mut whole, mut empty) = (0, 0);
+        for n in 1.. {
+            assert!(n < MANY, "{case:?}: the destroy never gets to its end");
+            let env = SimEnv::new();
+            if !case.stopped(&env, &dir, Stop::Kill, n).await {
+                break;
+            }
+            let after = durable(env.sim(), &dir).await;
+            env.sim().crash();
+            let before = durable(env.sim(), &dir).await;
+            let unsure: Vec<&String> = before
+                .keys()
+                .filter(|name| !after.contains_key(*name))
+                .chain(after.keys().filter(|name| !before.contains_key(*name)))
+                .collect();
+
+            assert!(unsure.len() <= 12, "too many to try: {unsure:?}");
+            for kept in 0..1u32 << unsure.len() {
+                let mut files = before.clone();
+                files.extend(after.clone());
+                for (i, name) in unsure.iter().enumerate() {
+                    if kept & (1 << i) == 0 {
+                        files.remove(*name);
+                    }
+                }
+                // A file may be empty at one stop and written at the next.
+                if tried.insert(files.clone()) {
+                    let env = holding(&files, &dir).await;
+                    let names: Vec<&String> = files.keys().collect();
+                    let when = format!("{case:?}, crash at operation {n}, {names:?}");
+                    match case.finishes(&env, &dir, &when).await {
+                        true => whole += 1,
+                        false => empty += 1,
+                    }
+                }
+            }
+        }
+        assert!(empty > 0, "{case:?}: never empty");
+        assert_eq!(whole > 0, !case.keys().is_empty(), "{case:?}");
+    }
+}
+
+/// More operations than an open here has, creation and sweep included.
+const LONG: u64 = 4 * MANY;
+
+/// The directory a destroy leaves when it stops once its marker is gone: a
+/// MANIFEST that nothing names, beside the lock and the caller's file.
+async fn left_without_a_marker(case: Case, dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    for n in 1..MANY {
+        let env = SimEnv::new();
+        assert!(
+            case.stopped(&env, dir, Stop::Failure, n).await,
+            "the destroy never stops without a marker"
+        );
+        let left = durable(env.sim(), dir).await;
+        if !left.keys().any(|name| name.starts_with("marker.")) {
+            assert!(
+                left.keys().any(|name| name.starts_with("MANIFEST-")),
+                "no MANIFEST is left: {left:?}"
+            );
+            return left;
+        }
+    }
+    panic!("the destroy never stops without a marker");
+}
+
+/// Opens the store with a stop at operation `n`, and says whether the open
+/// stopped there.
+async fn opened_short(case: Case, env: &SimEnv, dir: &Path, stop: Stop, n: u64) -> bool {
+    let fs = env.sim();
+    match stop {
+        Stop::Failure => {
+            fs.fail_at(n);
+            let stopped = case.open(env, dir).await.is_err();
+            fs.stop_failing();
+            stopped
+        }
+        Stop::Kill => {
+            let before = fs.ops();
+            fs.pause_at(n);
+            let mut open = std::pin::pin!(case.open(env, dir));
+            let mut cx = Context::from_waker(Waker::noop());
+            let stopped = open.as_mut().poll(&mut cx).is_pending();
+            if stopped {
+                assert_eq!(fs.ops(), before + n - 1, "stopped elsewhere");
+            }
+            stopped
+        }
+    }
+}
+
+/// Every directory a crash now may leave: each name made or removed since the
+/// directory's last sync is there or is not.
+async fn crashed(fs: &SimFs, dir: &Path) -> Vec<BTreeMap<String, Vec<u8>>> {
+    let after = durable(fs, dir).await;
+    fs.crash();
+    let before = durable(fs, dir).await;
+    let unsure: Vec<&String> = before
+        .keys()
+        .filter(|name| !after.contains_key(*name))
+        .chain(after.keys().filter(|name| !before.contains_key(*name)))
+        .collect();
+    assert!(unsure.len() <= 12, "too many to try: {unsure:?}");
+    let mut all = before.clone();
+    all.extend(after.clone());
+    (0..1u32 << unsure.len())
+        .map(|kept| {
+            let mut files = all.clone();
+            for (i, name) in unsure.iter().enumerate() {
+                if kept & (1 << i) == 0 {
+                    files.remove(*name);
+                }
+            }
+            files
+        })
+        .collect()
+}
+
+/// The open that follows a stopped destroy may stop as well. Where the destroy
+/// left no marker, that open is a creation, beside a MANIFEST no creation
+/// writes: wherever it stops, the open after it has to take the directory.
+#[compio::test]
+async fn a_creation_that_stops_beside_what_a_destroy_left_is_finished_too() {
+    let dir = PathBuf::from("/db");
+    let case = Case {
+        wal: Wal::Synced,
+        flushed: false,
+        since: Since::Created,
+    };
+    let left = left_without_a_marker(case, &dir).await;
+
+    for n in 1.. {
+        assert!(n < LONG, "the open never gets to its end");
+        let env = holding(&left, &dir).await;
+        if !opened_short(case, &env, &dir, Stop::Failure, n).await {
+            break;
+        }
+        let when = format!("the creation failed at operation {n}");
+        case.finishes(&env, &dir, &when).await;
+    }
+
+    let mut tried = BTreeSet::new();
+    for n in 1.. {
+        assert!(n < LONG, "the open never gets to its end");
+        let env = holding(&left, &dir).await;
+        if !opened_short(case, &env, &dir, Stop::Kill, n).await {
+            break;
+        }
+        for files in crashed(env.sim(), &dir).await {
+            if tried.insert(files.clone()) {
+                let env = holding(&files, &dir).await;
+                let names: Vec<&String> = files.keys().collect();
+                let when = format!("the creation crashed at operation {n}, {names:?}");
+                case.finishes(&env, &dir, &when).await;
+            }
+        }
+    }
+}
+
+/// A destroy is how a full disk gets room, so one that finds none for the
+/// MANIFEST or the marker that empty the database removes the files all the
+/// same. No room anywhere else is a failure like any other.
+#[compio::test]
+async fn a_destroy_with_no_room_to_empty_the_database_removes_it_all_the_same() {
+    let dir = PathBuf::from("/db");
+    for case in cases() {
+        let mut fell_back = 0;
+        for n in 1.. {
+            assert!(n < MANY, "{case:?}: the destroy never gets to its end");
+            let env = SimEnv::new();
+            let db = case.store(&env, &dir).await;
+            let fs = env.sim();
+            let held = listing(fs, &dir).await;
+            let before = fs.ops();
+            fs.fill_at(n);
+            let removed = db.destroy().await;
+            fs.stop_failing();
+            if fs.ops() - before < n {
+                break;
+            }
+            let when = format!("{case:?}, no room at operation {n}");
+            match removed {
+                Ok(mut removed) => {
+                    removed.sort();
+                    assert_eq!(removed, held, "{when}");
+                    assert!(listing(fs, &dir).await.is_empty(), "{when}");
+                    fell_back += 1;
+                }
+                Err(_) => {
+                    case.finishes(&env, &dir, &when).await;
+                }
+            }
+        }
+        assert!(fell_back > 0, "{case:?}: no destroy went on without room");
+    }
 }

@@ -1236,6 +1236,23 @@ freed the names and not the space would be only half of one. The directory
 itself stays, empty: `Fs` has no way to remove a directory, and a method on it
 is a method every embedder has to write (§10).
 
+**A destroy can stop anywhere, and the next open finishes it.** The files go one
+at a time, and a database left with a part of them would look like a damaged one
+and be refused for good. Oxia opens a shard's store to delete it, so it could
+never delete that one. So a destroy first makes the database an empty one, by a
+MANIFEST with no table in it and every log retired, which its marker makes
+current as in a rotation. Both are numbered past everything in the directory, so
+nothing the database consists of is written over. Then go the old files with the
+format marker, then the manifest marker, then the rest, `LOCK` last, with the
+directory synced between. A stop leaves the whole database, an empty one whose
+obsolete files an open sweeps, or no marker and a MANIFEST that nothing names,
+which a creation removes before it writes its own, so that it may stop between
+its markers and still be finished. Open and create took each of these before,
+and Pebble does too, so neither accepts anything new. The one exception is a
+disk with no room for that MANIFEST or its marker: removing a database is how
+room is made, so there the files go without them, as they did before, and a
+stop can leave a part of a database that no open takes.
+
 `disk_usage()` is Oxia's `DiskSpaceUsage`: the bytes of every file in the
 directory, which is the measurement `roble.disk.size` reports and the call that
 refreshes it. Pebble reaches the number from the other side, adding up the
@@ -2283,6 +2300,39 @@ there, because L1 and L2 then hold different stretches of keys. Counted on the
 simulated filesystem over 4,000,000 small records so loaded, with a
 notification for every 20: in the next million overwrites, compactions wrote
 5.8 bytes for each byte flushed, where they had written 11.6.
+
+**A table that meets nothing in the level below is moved there, not
+merged.** The table a level gives up is the one with the smallest share of
+overlap below, and often that share is nothing: while a level fills the one
+under it holds little, and keys written in order never meet what went down
+before them. A merge of such a table read it, decoded it, and encoded,
+compressed and wrote the same table again under a new number. Now the edit
+takes the table out of its level and puts it in the next, the file where it
+was: Pebble's move compaction, and RocksDB's trivial move. No block of it is
+read and nothing is written, its reader stays open, and the blocks of it the
+cache holds go on serving it, where a table written again came back cold.
+
+Two kinds of table are merged as before:
+
+- **One that holds a deletion**, of a key or of a range, which its properties
+  count. A merge into a level with nothing under the table drops the
+  deletion, and a table moved with it would keep it until something else
+  wrote the table again. A move would still be sound: nothing of the version
+  changes but the level the table is in, where it overlaps nothing, and all
+  that was above it is above it still.
+- **A table of L0**, which is a whole memtable and uncompressed, where the
+  levels below hold tables of their own size in their own compression.
+
+Over a load of six million records and the settle after it, compactions read
+2,049 MiB before and 1,469 MiB now, with 168 tables moved and the store the
+same size at the end; over 1.4 million records, 334 MiB and 197 MiB, with 34
+moved. Load and settle together spend 0.88 of the CPU a record over the six
+million, 0.84 over the 1.4 million and 0.94 at a 4 MiB memtable, and the
+settle of the six million takes 2.1 s where it took 2.9 (`bench/`, one core
+and 512 MiB, five rounds beside two copies of the store before). Where writes
+land all over a store whose levels are full there is little to move: in
+Oxia's mix and in YCSB A at a 4 MiB memtable it is a twentieth of what
+compactions read, and their CPU an operation did not move.
 
 **A table of L1 that costs more to keep than to move goes before any other.**
 Every compaction out of L0 writes the L1 tables it has keys for again, and the
