@@ -141,6 +141,10 @@ pub(crate) async fn make_dir<F: Fs>(fs: &F, dir: &Path) -> Result<()> {
 /// refused: a refusal would leave a directory that neither `open` nor this
 /// will ever touch again, where the database it was meant to be holds
 /// nothing anyone wrote ([`unfinished`]).
+///
+/// Refuses one with no marker too if it holds a table, or a log that is not
+/// empty: a database that lost both. A creation would empty its log 2, and the
+/// open would sweep its tables.
 pub(crate) async fn create<F: Fs>(fs: &F, dir: &Path, names: &[String]) -> Result<()> {
     if let Some(marker) = names.iter().find(|n| n.starts_with("marker."))
         && !unfinished(fs, dir, names).await?
@@ -149,6 +153,24 @@ pub(crate) async fn create<F: Fs>(fs: &F, dir: &Path, names: &[String]) -> Resul
             "will not create a database in {}: it already holds {marker}",
             dir.display()
         )));
+    }
+
+    let unmarked = !names.iter().any(|n| n.starts_with("marker."));
+    if unmarked {
+        for name in names {
+            let holds_data = match files::parse_filename(name).map(|p| p.file_type) {
+                Some(FileType::Table) => true,
+                Some(FileType::Log) => !is_empty(fs, &dir.join(name)).await?,
+                _ => false,
+            };
+            if holds_data {
+                return Err(Error::Unsupported(format!(
+                    "will not create a database in {}: it holds {name} and no marker.* file, so it \
+                     may be a database that lost its markers; none of its files was changed",
+                    dir.display()
+                )));
+            }
+        }
     }
 
     // A MANIFEST that no marker names, beside no marker at all, is what a
@@ -160,7 +182,7 @@ pub(crate) async fn create<F: Fs>(fs: &F, dir: &Path, names: &[String]) -> Resul
     // ([`unfinished`]). Nothing is lost that was not about to be, since the
     // sweep that ends a creating open removes such a file anyway. The
     // creation's own MANIFEST is left to be written over, as it always was.
-    if !names.iter().any(|n| n.starts_with("marker.")) {
+    if unmarked {
         let own = files::manifest_filename(MANIFEST_NUM);
         let mut removed = false;
         for name in names.iter().filter(|n| **n != own) {
@@ -269,12 +291,11 @@ async fn unfinished<F: Fs>(fs: &F, dir: &Path, names: &[String]) -> Result<bool>
     {
         return Ok(false);
     }
-    if !names.contains(&log) {
-        return Ok(true);
-    }
-    let disk = fs
-        .open(&dir.join(&log), crate::env::Access::ReadOnly)
-        .await?;
+    Ok(!names.contains(&log) || is_empty(fs, &dir.join(&log)).await?)
+}
+
+async fn is_empty<F: Fs>(fs: &F, path: &Path) -> Result<bool> {
+    let disk = fs.open(path, crate::env::Access::ReadOnly).await?;
     let len = disk.len().await;
     disk.close().await?;
     Ok(len? == 0)

@@ -171,7 +171,9 @@ impl<F: Fs> Options<F> {
     /// It does not make an open forgiving of anything else. A directory
     /// holding a `marker.` file is refused rather than written into,
     /// because what is there is either a database this would overwrite or a
-    /// creation that did not finish, and one marker cannot say which.
+    /// creation that did not finish, and one marker cannot say which. So is one
+    /// with no marker that holds a table or a log that is not empty: a database
+    /// that lost its markers.
     pub fn create_if_missing(mut self, create: bool) -> Self {
         self.create_if_missing = create;
         self

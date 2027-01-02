@@ -1448,6 +1448,15 @@ between the markers, and every later `create_if_missing` open failed. Anything m
 a marker, a log holding a write a database acknowledged before losing its
 manifest marker — is refused, and the operator clears the directory.
 
+**One holding no marker at all is refused if it holds a table, or a log that is
+not empty.** That is a database that lost both markers, to a copy or a removal
+that stopped, and a creation would drop what is left of it without a word. No
+creation leaves such a directory, and no destroy does but one that ran out of
+room ("`destroy()` and `disk_usage()`"). Pebble refuses less: a log with a
+record in it, and not a table, which it deletes. The price is that a removal
+that stopped there, whose rest used to be made a new database, now has to be
+finished by hand.
+
 Two numbers are worth stating. The MANIFEST takes file number 1 and the log 2,
 as Pebble's do, and the edit says 3 comes next, so the first flush numbers its
 table past the log rather than beside it. And the first key written to a

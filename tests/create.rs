@@ -424,6 +424,107 @@ async fn creation_will_not_write_over_a_database_missing_its_marker() {
     );
 }
 
+/// A database that lost both of its markers looks like a directory with no
+/// database in it, and a creation there would drop what it holds. It is refused
+/// with every file as it was: with the markers back, it opens whole.
+#[compio::test]
+async fn creation_will_not_write_over_a_database_missing_both_its_markers() {
+    let dir = PathBuf::from("/db");
+    for (case, flushed, logged) in [
+        ("a table", true, false),
+        ("a log that holds a write", false, true),
+        ("both", true, true),
+    ] {
+        let env = SimEnv::new();
+        let fs: &SimFs = env.sim();
+        let db = roble::open_with(&env, &dir, creating())
+            .await
+            .expect("create");
+        let mut keys: Vec<&[u8]> = Vec::new();
+        if flushed {
+            db.put(b"flushed", b"v").await.expect("put");
+            db.flush().await.expect("flush").expect("a table");
+            keys.push(b"flushed");
+        }
+        if logged {
+            db.put(b"logged", b"v").await.expect("put");
+            keys.push(b"logged");
+        }
+        db.close().await.expect("close");
+        let (markers, left): (Vec<String>, Vec<String>) = listing(fs, &dir)
+            .await
+            .into_iter()
+            .partition(|n| n.starts_with("marker."));
+        assert_eq!(left.iter().any(|n| n.ends_with(".sst")), flushed, "{case}");
+        for marker in &markers {
+            fs.remove(&dir.join(marker)).await.expect("remove");
+        }
+        let held = |fs: &SimFs| -> Vec<Option<Vec<u8>>> {
+            left.iter().map(|n| fs.durable(&dir.join(n))).collect()
+        };
+        let before = held(fs);
+
+        let err = roble::open_with(&env, &dir, creating())
+            .await
+            .expect_err("a database without its markers is not a directory to create in");
+        assert!(
+            left.iter().any(|n| {
+                (n.ends_with(".sst") || n.ends_with(".log"))
+                    && err
+                        .to_string()
+                        .contains(&format!("it holds {n} and no marker"))
+            }),
+            "{case}: the refusal should name what is in the way: {err}"
+        );
+        assert_eq!(listing(fs, &dir).await, left, "{case}");
+        assert_eq!(held(fs), before, "{case}: a file was written over");
+
+        for marker in &markers {
+            write_beside(fs, &dir.join(marker), b"").await;
+        }
+        let db = roble::open(&env, &dir).await.expect("open");
+        for key in keys {
+            let found = db.get(key, Comparison::Equal).await.expect("get");
+            assert!(found.is_some(), "{case}: {}", key.escape_ascii());
+        }
+    }
+}
+
+/// Files with no marker that hold nothing anyone wrote: empty logs, MANIFESTs,
+/// and one of the caller's.
+#[compio::test]
+async fn creation_goes_ahead_beside_files_that_hold_nothing() {
+    let env = SimEnv::new();
+    let dir = PathBuf::from("/db");
+    let fs: &SimFs = env.sim();
+    fs.mkdir_all(&dir).await.expect("mkdir");
+    for (name, bytes) in [
+        ("000002.log", &b""[..]),
+        ("000007.log", b""),
+        ("MANIFEST-000001", b"cut sh"),
+        ("MANIFEST-000006", b"cut sh"),
+        ("oxia-key-encoding-format", b"natural"),
+    ] {
+        write_beside(fs, &dir.join(name), bytes).await;
+    }
+    let db = roble::open_with(&env, &dir, creating())
+        .await
+        .expect("create");
+    db.put(b"key", b"value").await.expect("put");
+    db.close().await.expect("close");
+    let db = roble::open(&env, &dir).await.expect("open");
+    assert!(
+        db.get(b"key", Comparison::Equal)
+            .await
+            .expect("get")
+            .is_some()
+    );
+    assert_eq!(
+        fs.durable(&dir.join("oxia-key-encoding-format")),
+        Some(b"natural".to_vec())
+    );
+}
+
 #[compio::test]
 async fn creating_does_not_touch_a_database_that_is_already_there() {
     // `create_if_missing` is about the missing case and nothing else: an
